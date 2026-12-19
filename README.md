@@ -187,7 +187,7 @@ preview are built on gpui-kit and GPUI, which are themselves young.
 | Edit a block in the rendered view | click it | click it |
 | Finish editing a block | Escape (or click elsewhere) | Escape (or click elsewhere) |
 | Block menu / clipboard | right-click the editor | right-click the editor |
-| Preview theme | right-click the preview or the rendered document | same |
+| Theme, effects | View, Theme / Effects, or right-click the preview or the rendered document | same |
 | Find in editor | Ctrl+F | Cmd+F |
 | Find and replace | Ctrl+H | Cmd+Shift+F |
 | Document start / end | Ctrl+Home / Ctrl+End | Cmd+Up / Cmd+Down |
