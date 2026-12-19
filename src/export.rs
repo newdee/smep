@@ -294,9 +294,15 @@ fn blog_stylesheet(palette: &Palette) -> String {
         Face::Serif => CSS_SERIF,
         Face::Mono => CSS_MONO,
     };
+    // The blog's headings are serif over its body; a monospace page keeps
+    // them monospace, as the window draws them.
+    let heading_font = match palette.face {
+        Face::Mono => CSS_MONO,
+        Face::Sans | Face::Serif => CSS_SERIF,
+    };
     format!(
         "/* smep: the {name} look. Save a copy as export.css in smep's config directory to make it your own. */\n\
-:root{{color-scheme:{scheme};--paper:{paper};--paper-dim:{wash};--ink:{ink};--ink-soft:{soft};--ink-faint:{faint};--line:{line};--accent:{accent};--accent-soft:{soft_accent};--code-bg:{code_bg};--code-surface:{surface};--code-head-bg:{rail};--code-frame:{frame};--font-body:{body_font};--font-serif:{CSS_SERIF};--font-mono:{CSS_MONO}}}\n\
+:root{{color-scheme:{scheme};--paper:{paper};--paper-dim:{wash};--ink:{ink};--ink-soft:{soft};--ink-faint:{faint};--line:{line};--accent:{accent};--accent-soft:{soft_accent};--code-bg:{code_bg};--code-surface:{surface};--code-head-bg:{rail};--code-frame:{frame};--font-body:{body_font};--font-serif:{heading_font};--font-mono:{CSS_MONO}}}\n\
 body{{margin:0;background:var(--paper);color:var(--ink);font-family:var(--font-body);font-size:1.02rem;line-height:1.85;overflow-wrap:break-word;-webkit-font-smoothing:antialiased}}\n\
 main{{max-width:44rem;margin:0 auto;padding:3rem 1.25rem 4rem}}\n\
 main>:first-child{{margin-top:0}}\n\
@@ -540,6 +546,11 @@ fn blog_preamble(palette: &Palette) -> String {
         Face::Serif => SERIF_FONTS,
         Face::Mono => CODE_FONTS,
     };
+    // As in the stylesheet: serif headings, monospace on a monospace page.
+    let heading_fonts = match palette.face {
+        Face::Mono => CODE_FONTS,
+        Face::Sans | Face::Serif => SERIF_FONTS,
+    };
     format!(
         "// smep: the {name} look. Save a copy as export.typ in smep's config directory to make it your own.\n\
 #let paper = rgb({paper:?})\n\
@@ -605,7 +616,7 @@ fn blog_preamble(palette: &Palette) -> String {
         surface = theme::hex(palette.code_surface),
         rail = theme::hex(palette.code_rail),
         code_frame = theme::hex(palette.code_frame),
-        serif_fonts = fonts(SERIF_FONTS),
+        serif_fonts = fonts(heading_fonts),
         code_fonts = fonts(CODE_FONTS),
         body_fonts = fonts(body_fonts),
         // Typst sets raw text at 0.8 of its surroundings on its own, so the
@@ -1230,6 +1241,39 @@ mod tests {
         // A PDF prints in the light page of the family.
         assert_eq!(PreviewTheme::BookDark.print_palette(), book);
         assert_eq!(PreviewTheme::System.print_palette(), book);
+    }
+
+    #[test]
+    fn a_print_takes_the_light_colours_and_keeps_the_type() {
+        use crate::theme::{ALL, Face};
+        for theme in ALL {
+            let light = theme.light().palette().unwrap();
+            let print = theme.print_palette();
+            assert_eq!(print.background, light.background, "{theme:?}");
+            assert_eq!(print.foreground, light.foreground, "{theme:?}");
+            if let Some(own) = theme.palette() {
+                assert_eq!(
+                    (print.face, print.design),
+                    (own.face, own.design),
+                    "{theme:?}"
+                );
+            }
+            // Every theme but Phosphor shares its type with its light one:
+            // its PDF is what it was.
+            if theme != PreviewTheme::Phosphor {
+                assert_eq!(print, light, "{theme:?}");
+            }
+        }
+        let phosphor = PreviewTheme::Phosphor.print_palette();
+        assert_eq!(phosphor.face, Face::Mono);
+        // A monospace page sets its headings monospace too, in both.
+        assert!(
+            preamble(&phosphor).contains(&format!("#let serif = ({})", typst_fonts(CODE_FONTS)))
+        );
+        assert!(stylesheet(&phosphor).contains(&format!("--font-serif:{CSS_MONO};")));
+        let night = PreviewTheme::Night.palette().unwrap();
+        assert!(preamble(&night).contains(&format!("#let serif = ({})", typst_fonts(SERIF_FONTS))));
+        assert!(stylesheet(&night).contains(&format!("--font-serif:{CSS_SERIF};")));
     }
 
     #[test]

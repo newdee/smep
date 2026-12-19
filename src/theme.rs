@@ -736,11 +736,22 @@ impl PreviewTheme {
         self.palette().unwrap_or_else(|| Palette::from_app(theme))
     }
 
-    /// The palette a PDF is printed with: the light theme of this family.
+    /// The palette a PDF is printed with: the light theme of this family's
+    /// colours (print is ink on paper), in this theme's type (Phosphor
+    /// prints in Mist Glass's colours, still monospace).
     pub fn print_palette(self) -> Palette {
-        self.light()
+        let ink = self
+            .light()
             .palette()
-            .expect("the light theme of a family is a fixed one")
+            .expect("the light theme of a family is a fixed one");
+        match self.palette() {
+            Some(own) => Palette {
+                face: own.face,
+                design: own.design,
+                ..ink
+            },
+            None => ink,
+        }
     }
 }
 

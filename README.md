@@ -127,8 +127,8 @@ preview are built on gpui-kit and GPUI, which are themselves young.
   lists, tables, code, quotes, footnotes, local images; Book's serif is
   built in, CJK text uses the system's fonts) or as a standalone HTML page,
   under File. Both wear the
-  preview's look (a PDF the light one of its family: print is ink on
-  paper). `smep --css` and `smep --typst` print the stylesheet and the
+  preview's look (a PDF in the light colours of its family, print being
+  ink on paper, in the theme's own type). `smep --css` and `smep --typst` print the stylesheet and the
   Typst preamble behind them; saved as `export.css` or `export.typ` in
   the config directory, your edited copy is what every export uses.
 - Set like a book: the document reads in Book, the default, on screen, in

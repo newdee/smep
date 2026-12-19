@@ -189,8 +189,11 @@ frame. From the palette:
 - a PDF: `export::preamble` writes it as Typst `set` / `show` rules. The
   markup `to_typst` emits carries no colour, stroke or size of its own
   (a test checks), so the preamble is the whole look. A PDF takes the
-  light theme of the preview's family (`PreviewTheme::light`): print is
-  ink on paper. Typst sets raw text at 0.8 of its surroundings by itself,
+  colours of the light theme of the preview's family
+  (`PreviewTheme::light`): print is ink on paper. It keeps the theme's own
+  type (`PreviewTheme::print_palette`): Phosphor prints in Mist Glass's
+  colours, still monospace, and a monospace page sets its headings
+  monospace too (the Blog design's headings are otherwise serif). Typst sets raw text at 0.8 of its surroundings by itself,
   so the preamble gives code an absolute size; and `par(..)` around a raw
   block drops its text from the page (a block in a paragraph), so the
   board sets `par` with a `set` rule instead (the read-back test caught
