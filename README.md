@@ -14,9 +14,15 @@ place, block by block.
 
 ## Status
 
-`0.1.20` is the twenty-first release: Vim mode substitutes with `:s` over
-ranges (`:%s`, `:'<,'>s`), changes options with `:set`, and its searches
-take Vim's patterns. 0.1.19 let it shift lines with `>` and `<` and
+`0.1.21` is the twenty-second release: six themes that dress the whole
+window (Aurora, Neon Dusk, Phosphor, Mist Glass, Ink, Blueprint) and
+effects you turn on or off under View, Effects (themes that fade into each
+other, a glowing cursor on a lit line, ink drops while typing, a flash
+after a jump, an outline marker that follows your reading with a progress
+bar, pages that rise into place, a § beside headings, gradient accents,
+a translucent window), on gpui-kit 1.0. 0.1.20 let Vim mode substitute
+with `:s` over ranges (`:%s`, `:'<,'>s`), change options with `:set`, and
+search with Vim's patterns. 0.1.19 let it shift lines with `>` and `<` and
 highlight the last search's matches until `:noh`. 0.1.18 gave it
 its command line, `:w`, `:q`, `:q!`, `:wq`, `:x`, and searches with `/`,
 `?`, `n`, `N`, `*` and `#`. 0.1.17 brought Vim mode (Edit, Vim Mode), which gives the
