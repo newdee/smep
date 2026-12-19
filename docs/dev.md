@@ -199,6 +199,68 @@ frame. From the palette:
   call into the text right after it, swallowing a `;` and taking `.x`,
   `(` or `[` as more of the call.
 
+### Themes that dress the window
+
+Aurora, Neon Dusk, Phosphor, Mist Glass, Ink and Blueprint carry a
+`theme::Chrome` (heading, emphasis, code, link, mark and caret colours)
+beside their palette. `PreviewTheme::chrome_config` turns the two into a
+gpui-kit `ThemeConfig` through the same JSON keys as
+`assets/themes/paper.json` (a test checks every key Paper sets is set, and
+known to the schema); `theme::apply_chrome` makes it both the light and
+the dark theme, so the system's mode no longer matters. Every other theme
+puts Paper back, light or dark as the system is (`Smep::system_dark`,
+from the window's appearance; smep no longer calls
+`Theme::sync_system_appearance`, it re-dresses itself). A palette has
+`face` (sans, serif or mono: Phosphor's page, HTML and PDF are mono),
+`accent2` (a second accent for gradients), `glow` and `glass` (the
+paper's opacity on a translucent window).
+
+### Effects
+
+`src/motion.rs` holds the effects (`Effects`, a `[effects]` table in
+`settings.toml`, every key defaulting on but `translucent`) and what they
+draw. The rules:
+
+- Time is `cx.background_executor().now()`, never `Instant::now()`: the
+  test clock moves it (`advance_clock`), so fades, glides and drops are
+  tested to the frame.
+- Everything drawn over the window is a `deferred(anchored())` overlay at
+  bounds measured in the last frame (`LineInput::caret`,
+  `ListState::bounds_for_item`, an outline row's `on_prepaint`), each with
+  a `debug_selector` the tests look for. A `cx.notify` inside
+  `on_prepaint` is dropped; `window.on_next_frame` carries it. Tests have no
+  frame loop: `window.simulate_next_frame` delivers those.
+- A mark that moves is a `motion::Glide` keyed by what it marks (the
+  cursor's offset in one input, an outline row in one tab): a new key
+  glides from where the mark shows now, the same key whose place moved
+  (scrolling) moves with it at once.
+- A theme fade (`ThemeFade`) mixes every `ThemeColor` through its
+  `#rrggbbaa` serialisation, a frame at a time from a task; the page's
+  palette mixes alongside. Anything else that re-dresses the window
+  (`Smep::redress`: an effect, the system's appearance) ends the fade
+  first, or the fade would paint the old dress back over the new one.
+- Deferred work asks again when it runs: ink queued for the next frame is
+  dropped only if `Smep::inking` still holds.
+- Under the system's reduced motion (`cx.reduce_motion()`) nothing fades,
+  no ink or flash shows, glides snap, and `with_animation` shows its last
+  frame.
+- Translucency sets the window's background appearance (Mica on Windows,
+  `Blurred` elsewhere), the theme's background to `glass` opacity, the bars
+  to a film and the editor clear. The blur's tint follows the system's
+  mode, not the theme, so over a backdrop of the other brightness the
+  glass thickens to `GLASS_AGAINST` (`motion::on_backdrop`); Mist Glass at
+  .52 over dark Mica measured `8f8f93` grey without it, `dbdde0` with it.
+
+The demo the effects came from could do four things the window cannot:
+hide only the editor's caret (gpui-kit's caret is one setting for every
+input, the find box and Vim's command line included), animate headings
+one by one or show details on hover inside `TextView` (no per-block
+hook), and paint h1, quotes or rules with a gradient (`TextViewStyle`
+takes colours, not fills). They became the glow beside the native caret,
+the whole page rising into place, a § overlay beside the heading, and
+gradients only where the window draws (the tab underline through
+`tokens.primary`, the outline marker, the progress bar).
+
 ## Tabs, the outline, one smep
 
 `app::Smep` is the window; each open document is a `DocumentTab` (its

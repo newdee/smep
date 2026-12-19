@@ -1,10 +1,12 @@
 //! The root view: the open documents in tabs, each a Markdown editor and
 //! its live preview, with the outline of the one on screen beside it.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 // The preview uses gpui-base's `TextView` directly: the component wrapper
 // folds its own style onto the app theme and offers no colour overrides,
@@ -26,8 +28,8 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _, Theme, TitleBar, h_flex, h_resizable,
-    resizable_panel, v_flex, window_border,
+    ActiveTheme as _, Selectable as _, Sizable as _, Theme, ThemeColor, TitleBar, h_flex,
+    h_resizable, resizable_panel, v_flex, window_border,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -43,6 +45,7 @@ use crate::keymap::{
     Quit, Save, SaveAs, TextFull, TextMedium, TextNarrow, TextWide, ToggleEditing,
     ToggleFullscreen, ToggleMenuBar, ToggleOutline, ToggleVim, ViewRendered, ViewSource, ViewSplit,
 };
+use crate::motion::{self, Effect, Glide, InkDrop, ThemeFade};
 use crate::outline::{self, SectionKey};
 use crate::rendered::{self, RenderedEvent, RenderedView};
 use crate::settings::{Settings, TextWidth, ViewMode};
@@ -246,6 +249,17 @@ trait LineInput {
     /// Window-space bounds of the character at the cursor, for Vim's block
     /// cursor: a half-square at the end of a line.
     fn cursor_char_bounds(&self) -> Option<Bounds<Pixels>>;
+    /// The cursor, while it is on screen.
+    fn caret(&self) -> Option<Caret>;
+}
+
+/// Where the cursor is: its offset in the text, its bounds in the window
+/// (a caret's width, a row's height) and the bounds of the input it is in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Caret {
+    offset: usize,
+    bounds: Bounds<Pixels>,
+    field: Bounds<Pixels>,
 }
 
 impl<M: MultiLineMode> LineInput for InputBaseState<M> {
@@ -279,6 +293,20 @@ impl<M: MultiLineMode> LineInput for InputBaseState<M> {
             .filter(|end| end.top() == caret.top() && end.left() > caret.left())
             .map_or(caret.size.height / 2., |end| end.left() - caret.left());
         Some(Bounds::new(caret.origin, size(width, caret.size.height)))
+    }
+
+    fn caret(&self) -> Option<Caret> {
+        let offset = self.cursor();
+        let bounds = self.range_to_bounds(&(offset..offset))?;
+        let field = self.input_bounds();
+        // A row half scrolled out of the input is off screen too.
+        let shown =
+            bounds.top() >= field.top() - px(1.) && bounds.bottom() <= field.bottom() + px(1.);
+        shown.then_some(Caret {
+            offset,
+            bounds,
+            field,
+        })
     }
 }
 
@@ -401,8 +429,60 @@ pub struct Smep {
     /// The editor Vim's keys last went to.
     vim_editor: Option<EntityId>,
     vim_prompt: Option<VimPrompt>,
+    /// Whether the system's appearance is dark, for the themes that follow it.
+    system_dark: bool,
+    /// The colours on their way from the last theme to this one.
+    fade: Option<ThemeFade>,
+    fade_task: Option<Task<()>>,
+    /// The window's background as last set: opaque, or the system's blur.
+    backdrop: WindowBackgroundAppearance,
+    /// The cursor's glow and its line's light, gliding after it.
+    caret_glide: Option<Glide>,
+    line_glide: Option<Glide>,
+    /// The outline's marker, gliding from section to section.
+    marker_glide: Option<Glide>,
+    /// Where the outline's marked row (with its index) was laid out last,
+    /// and the window's body under its bars (the outline's height): the
+    /// marker is drawn over the row, inside the body.
+    marked_row: Rc<Cell<Option<LaidOutRow>>>,
+    body_view: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The drops of ink spreading from the cursor.
+    ink: Vec<InkDrop>,
+    /// The heading lit after a jump to it.
+    flash: Option<Flash>,
+    /// Counts the pages shown, so that each rises into place anew.
+    pages_shown: u64,
+    /// The heading under the pointer in the page, which shows its §.
+    anchor: Option<usize>,
+    /// Names each drop of ink and each flash, so each animates anew.
+    next_mark: u64,
     _subscriptions: Vec<Subscription>,
 }
+
+/// A heading of tab `tab` lit after a jump to it.
+#[derive(Clone, Copy, Debug)]
+struct Flash {
+    id: u64,
+    tab: TabId,
+    heading: usize,
+    started: Instant,
+}
+
+/// How often a theme fade redraws: a frame at 60 Hz.
+const FADE_FRAME: Duration = Duration::from_millis(16);
+
+/// The system's blur behind a translucent window: Mica on Windows 11, the
+/// window's own blur elsewhere (vibrancy on macOS, the compositor's on
+/// Linux, where it has one).
+const BLUR: WindowBackgroundAppearance = if cfg!(target_os = "windows") {
+    WindowBackgroundAppearance::MicaBackdrop
+} else {
+    WindowBackgroundAppearance::Blurred
+};
+
+/// How far left of the page's text the pointer still counts as over a
+/// heading, so it can reach the § there.
+const ANCHOR_REACH: Pixels = px(44.);
 
 /// How far an arrow key scrolls the document being read; a page is the
 /// viewport less this.
@@ -430,6 +510,51 @@ fn preview_state(
 ///
 /// The editor reports its first visible display row; the display map turns
 /// it into a buffer line, which differs from it under soft wrap and folds.
+/// An outline row's index and where it was laid out.
+type LaidOutRow = (usize, Bounds<Pixels>);
+
+/// The themes as menu entries, the current one checked; those that dress
+/// the whole window after a rule.
+fn theme_items(mut menu: PopupMenu, current: PreviewTheme, this: WeakEntity<Smep>) -> PopupMenu {
+    let mut ruled = false;
+    for theme in theme::ALL {
+        if theme.chrome().is_some() && !ruled {
+            menu = menu.separator();
+            ruled = true;
+        }
+        let this = this.clone();
+        menu = menu.item(
+            PopupMenuItem::new(theme.label())
+                .checked(theme == current)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.set_preview_theme(theme, cx));
+                }),
+        );
+    }
+    menu
+}
+
+/// The effects as menu entries, checked while on; a click turns one over.
+fn effect_items(mut menu: PopupMenu, on: motion::Effects, this: WeakEntity<Smep>) -> PopupMenu {
+    for effect in Effect::ALL {
+        let this = this.clone();
+        let was = on.get(effect);
+        menu = menu.item(PopupMenuItem::new(effect.label()).checked(was).on_click(
+            move |_, _, cx| {
+                let _ = this.update(cx, |this, cx| this.set_effect(effect, !was, cx));
+            },
+        ));
+    }
+    menu
+}
+
+fn is_dark(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark
+    )
+}
+
 fn top_visible_line(state: &EditorState) -> Option<usize> {
     let top_row = state.visible_row_range()?.start;
     Some(state.display_map().display_row_to_buffer_line(top_row))
@@ -442,12 +567,19 @@ impl Smep {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Theme::sync_system_appearance(Some(window), cx);
-
         let this = cx.weak_entity();
         let subscriptions = vec![
-            window.observe_window_appearance(|window, cx| {
-                Theme::sync_system_appearance(Some(window), cx);
+            window.observe_window_appearance({
+                let this = this.clone();
+                move |window, cx| {
+                    let dark = is_dark(window.appearance());
+                    let _ = this.update(cx, |this, cx| {
+                        if this.system_dark != dark {
+                            this.system_dark = dark;
+                            this.redress(cx);
+                        }
+                    });
+                }
             }),
             // Vim mode sees every keystroke before the key bindings and the
             // editor do, and keeps the ones it uses from them.
@@ -498,8 +630,23 @@ impl Smep {
             vim: Vim::default(),
             vim_editor: None,
             vim_prompt: None,
+            system_dark: is_dark(window.appearance()),
+            fade: None,
+            fade_task: None,
+            backdrop: WindowBackgroundAppearance::Opaque,
+            caret_glide: None,
+            line_glide: None,
+            marker_glide: None,
+            marked_row: Rc::default(),
+            body_view: Rc::default(),
+            ink: Vec::new(),
+            flash: None,
+            pages_shown: 0,
+            anchor: None,
+            next_mark: 0,
             _subscriptions: subscriptions,
         };
+        this.dress(cx);
         this.push_tab(document, window, cx);
         this.refresh_title(window);
         // Reading mode: the reading pane holds the focus so the root's
@@ -671,7 +818,49 @@ impl Smep {
         if shown && Self::slash_typed(editor.read(cx)) {
             self.open_insert_menu(window, cx);
         }
+        // A drop of ink where the edit left the cursor, once the frame with
+        // the new text has laid it out.
+        if shown && self.inking(cx) {
+            let this = cx.weak_entity();
+            window.on_next_frame(move |window, cx| {
+                let _ = this.update(cx, |this, cx| this.drop_ink(window, cx));
+            });
+        }
         cx.notify();
+    }
+
+    /// Whether typing drops ink now.
+    fn inking(&self, cx: &App) -> bool {
+        self.editing && self.settings.effects.ink && !cx.reduce_motion()
+    }
+
+    /// Let a drop of ink spread from the cursor of the input being typed in.
+    fn drop_ink(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let editor = self.active_editor(cx);
+        // Asked again: the effect (or the system's motion) may have changed
+        // since the edit asked for the drop.
+        if !self.inking(cx) || !editor.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let Some(caret) = editor.read(cx, |state| state.caret()) else {
+            return;
+        };
+        let id = self.next_mark();
+        self.ink.push(InkDrop {
+            id,
+            at: point(caret.bounds.left(), caret.bounds.center().y),
+            started: cx.background_executor().now(),
+        });
+        if self.ink.len() > motion::INK_DROPS {
+            self.ink.remove(0);
+        }
+        cx.notify();
+    }
+
+    /// A new name for a drop of ink or a flash.
+    fn next_mark(&mut self) -> u64 {
+        self.next_mark += 1;
+        self.next_mark
     }
 
     /// Keep the editors' search highlight in step with Vim's: the tab on
@@ -763,6 +952,9 @@ impl Smep {
     /// over (`set_view_mode`).
     fn show_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.insert_menu = None;
+        // The page shown rises into place; the § of the last one goes.
+        self.pages_shown += 1;
+        self.anchor = None;
         // A command line belongs to the editor it was opened from.
         self.close_vim_prompt(false, window, cx);
         if self.editing {
@@ -878,14 +1070,146 @@ impl Smep {
         self.settings.preview_theme
     }
 
-    /// Switch the preview theme and remember it. A failed write only warns:
-    /// the theme still applies for this session.
+    /// Switch the theme and remember it; the window fades into it when
+    /// that effect is on. A failed write only warns: the theme still
+    /// applies for this session.
     pub fn set_preview_theme(&mut self, theme: PreviewTheme, cx: &mut Context<Self>) {
         if self.settings.preview_theme == theme {
             return;
         }
+        let from = (self.settings.effects.crossfade && !cx.reduce_motion())
+            .then(|| (cx.theme().colors, self.palette(cx)));
         self.settings.preview_theme = theme;
         self.save_settings();
+        self.dress(cx);
+        if let Some((colors, palette)) = from {
+            self.start_fade(colors, palette, cx);
+        }
+        cx.notify();
+    }
+
+    /// Dress the application for the theme and the effects: the theme's own
+    /// window, or Paper as the system's appearance says; then the accents'
+    /// gradient and the glass.
+    fn dress(&self, cx: &mut App) {
+        let theme = self.preview_theme();
+        theme::apply_chrome(theme, self.system_dark, cx);
+        let palette = self.effects_palette(theme.resolve(cx.theme()));
+        motion::dress(&palette, &self.settings.effects, cx);
+    }
+
+    /// The theme's palette under the effects, over the system's backdrop.
+    fn effects_palette(&self, palette: theme::Palette) -> theme::Palette {
+        motion::on_backdrop(self.settings.effects.palette(palette), self.system_dark)
+    }
+
+    /// Dress again for something other than a new theme (the system's
+    /// appearance, an effect): at once, ending a fade, which would paint
+    /// its colours, mixed toward the old dress, back over the new one.
+    fn redress(&mut self, cx: &mut Context<Self>) {
+        self.fade = None;
+        self.fade_task = None;
+        self.dress(cx);
+        cx.notify();
+    }
+
+    /// The page's palette as the window draws it now: the theme's under the
+    /// effects, part of the way from the last theme's while they fade.
+    fn palette(&self, cx: &App) -> theme::Palette {
+        let palette = self.effects_palette(self.preview_theme().resolve(cx.theme()));
+        let fading = self
+            .fade
+            .as_ref()
+            .and_then(|fade| Some((fade, fade.amount(cx.background_executor().now())?)));
+        match fading {
+            Some((fade, amount)) => fade.palette(&palette, amount),
+            None => palette,
+        }
+    }
+
+    /// The page's palette as it is painted: [`Self::palette`], on the
+    /// window's glass when that is on.
+    fn page_palette(&self, cx: &App) -> theme::Palette {
+        let palette = self.palette(cx);
+        if self.settings.effects.translucent {
+            motion::page_on_glass(palette, cx.theme().background)
+        } else {
+            palette
+        }
+    }
+
+    /// Fade the application's colours from `from` (and the page's from
+    /// `from_palette`) into the theme just dressed, a frame at a time.
+    fn start_fade(
+        &mut self,
+        from: ThemeColor,
+        from_palette: theme::Palette,
+        cx: &mut Context<Self>,
+    ) {
+        let fade = ThemeFade::new(
+            &from,
+            &cx.theme().colors,
+            from_palette,
+            cx.background_executor().now(),
+        );
+        let start = fade.colors(0.);
+        Theme::update(cx, |theme| theme.colors = start);
+        self.fade = Some(fade);
+        // Replacing the task cancels the fade it was running.
+        self.fade_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(FADE_FRAME).await;
+                match this.update(cx, |this, cx| this.step_fade(cx)) {
+                    Ok(true) => {}
+                    _ => return,
+                }
+            }
+        }));
+    }
+
+    /// One frame of the fade. False once it is over, the new theme then in
+    /// place to the last token.
+    fn step_fade(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(fade) = &self.fade else {
+            return false;
+        };
+        match fade.amount(cx.background_executor().now()) {
+            Some(amount) => {
+                let colors = fade.colors(amount);
+                Theme::update(cx, |theme| theme.colors = colors);
+                cx.notify();
+                true
+            }
+            None => {
+                self.fade = None;
+                self.dress(cx);
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    pub fn effects(&self) -> motion::Effects {
+        self.settings.effects
+    }
+
+    /// Turn an effect on or off; remembered.
+    pub fn set_effect(&mut self, effect: Effect, on: bool, cx: &mut Context<Self>) {
+        if self.settings.effects.get(effect) == on {
+            return;
+        }
+        self.settings.effects.set(effect, on);
+        self.save_settings();
+        match effect {
+            Effect::Translucent | Effect::Accents => self.redress(cx),
+            Effect::CaretGlow => self.caret_glide = None,
+            Effect::LineGlide => self.line_glide = None,
+            Effect::Ink => self.ink.clear(),
+            Effect::OutlineFollow => self.marker_glide = None,
+            Effect::JumpFlash => self.flash = None,
+            Effect::HeadingAnchors => self.anchor = None,
+            Effect::Crossfade | Effect::PageEntrance => {}
+        }
         cx.notify();
     }
 
@@ -1231,6 +1555,7 @@ impl Smep {
         let outline = self.outline_shown();
         let text_width = self.text_width();
         let current_theme = self.preview_theme();
+        let effects = self.effects();
         let vim_mode = self.vim_enabled();
         let this = cx.weak_entity();
 
@@ -1310,20 +1635,11 @@ impl Smep {
                                 .action(action),
                         );
                     }
-                    let themes = PopupMenu::build(window, cx, |mut submenu, _, _| {
-                        for candidate in theme::ALL {
-                            let this = this.clone();
-                            submenu = submenu.item(
-                                PopupMenuItem::new(candidate.label())
-                                    .checked(candidate == current_theme)
-                                    .on_click(move |_, _, cx| {
-                                        let _ = this.update(cx, |this, cx| {
-                                            this.set_preview_theme(candidate, cx)
-                                        });
-                                    }),
-                            );
-                        }
-                        submenu
+                    let themes = PopupMenu::build(window, cx, |submenu, _, _| {
+                        theme_items(submenu, current_theme, this.clone())
+                    });
+                    let effect_menu = PopupMenu::build(window, cx, |submenu, _, _| {
+                        effect_items(submenu, effects, this.clone())
                     });
                     let widths = PopupMenu::build(window, cx, |mut submenu, _, _| {
                         for candidate in TextWidth::ALL {
@@ -1347,7 +1663,8 @@ impl Smep {
                                 .checked(outline)
                                 .action(Box::new(ToggleOutline)),
                         )
-                        .item(PopupMenuItem::submenu("Preview Theme", themes))
+                        .item(PopupMenuItem::submenu("Theme", themes))
+                        .item(PopupMenuItem::submenu("Effects", effect_menu))
                         .item(PopupMenuItem::submenu("Text Width", widths))
                         .separator()
                         .menu("Next Tab", Box::new(NextTab))
@@ -1669,6 +1986,14 @@ impl Smep {
                 });
             }
         }
+        if self.settings.effects.jump_flash && !cx.reduce_motion() {
+            self.flash = Some(Flash {
+                id: self.next_mark(),
+                tab: self.tab().id,
+                heading: ix,
+                started: cx.background_executor().now(),
+            });
+        }
         cx.notify();
     }
 
@@ -1800,6 +2125,8 @@ impl Smep {
         let headings = &self.tab().headings;
         let rows = self.outline_rows();
         let marked = current.and_then(|ix| outline::shown_for(headings, &rows, ix));
+        let marked_row = self.marked_row.clone();
+        let this = cx.weak_entity();
         let entries = rows.iter().map(|row| {
             let ix = row.ix;
             let heading = &headings[ix];
@@ -1849,6 +2176,19 @@ impl Smep {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.jump_to_heading(ix, window, cx);
                 }))
+                // The marker slides over the marked row: it is drawn where
+                // the row was laid out, and a row laid out anew redraws it.
+                .when(marked == Some(ix), |row| {
+                    let (marked_row, this) = (marked_row.clone(), this.clone());
+                    row.on_prepaint(move |bounds, window, _| {
+                        if marked_row.get() != Some((ix, bounds)) {
+                            marked_row.set(Some((ix, bounds)));
+                            window.on_next_frame(move |_, cx| {
+                                let _ = this.update(cx, |_, cx| cx.notify());
+                            });
+                        }
+                    })
+                })
         });
         // The depth: how deep the outline lists, one level to all.
         let depth = self.outline_depth();
@@ -2560,21 +2900,16 @@ impl Smep {
     ) {
         let current = self.preview_theme();
         let this = cx.weak_entity();
+        let effects = PopupMenu::build(window, cx, {
+            let (this, on) = (this.clone(), self.effects());
+            move |menu, _, _| effect_items(menu, on, this)
+        });
         self.open_menu(
             position,
-            move |mut menu| {
-                for theme in theme::ALL {
-                    let this = this.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(theme.label())
-                            .checked(theme == current)
-                            .on_click(move |_, _, cx| {
-                                let _ =
-                                    this.update(cx, |this, cx| this.set_preview_theme(theme, cx));
-                            }),
-                    );
-                }
-                menu
+            move |menu| {
+                theme_items(menu, current, this)
+                    .separator()
+                    .item(PopupMenuItem::submenu("Effects", effects))
             },
             window,
             cx,
@@ -2688,6 +3023,307 @@ impl Smep {
         )
     }
 
+    /// The accents of the window's own colours (the cursor, the outline
+    /// and the bars are the application theme's, not the page's): the
+    /// theme's second accent and glow where the theme dresses the window.
+    fn chrome_palette(&self, palette: &theme::Palette, cx: &App) -> theme::Palette {
+        let own = self.preview_theme().chrome().is_some();
+        theme::Palette {
+            link: cx.theme().link,
+            accent2: palette.accent2.filter(|_| own),
+            glow: palette.glow && own,
+            ..*palette
+        }
+    }
+
+    /// The effects drawn over the window: the cursor's glow and line, the
+    /// ink, a heading's flash and §, the outline's marker. Asks for the next
+    /// frame while a mark is on its way.
+    fn render_effects(
+        &mut self,
+        palette: &theme::Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let effects = self.settings.effects;
+        let (now, still) = (cx.background_executor().now(), cx.reduce_motion());
+        let chrome = self.chrome_palette(palette, cx);
+        let caret_colour = cx.theme().caret;
+        let mut out = Vec::new();
+        let mut moving = false;
+
+        // The cursor: its line lit, a glow on it, both gliding after it.
+        let editor = self.active_editor(cx);
+        let caret = (self.editing
+            && self.insert_menu.is_none()
+            && (effects.caret_glow || effects.line_glide)
+            && editor.focus_handle(cx).is_focused(window))
+        .then(|| editor.read(cx, |state| state.caret()))
+        .flatten();
+        match caret {
+            Some(caret) => {
+                let key = (editor.entity_id().as_u64(), caret.offset);
+                if effects.line_glide {
+                    let band = Bounds::new(
+                        point(caret.field.left(), caret.bounds.top()),
+                        size(caret.field.size.width, caret.bounds.size.height),
+                    );
+                    let glide = motion::glide(
+                        &mut self.line_glide,
+                        key,
+                        band,
+                        motion::LINE_GLIDE,
+                        still,
+                        now,
+                    );
+                    moving |= glide.moving(now);
+                    out.push(motion::line_band(glide.at(now), chrome.link));
+                }
+                if effects.caret_glow {
+                    let glide = motion::glide(
+                        &mut self.caret_glide,
+                        key,
+                        caret.bounds,
+                        motion::CARET_GLIDE,
+                        still,
+                        now,
+                    );
+                    moving |= glide.moving(now);
+                    out.push(motion::caret_glow(glide.at(now), caret_colour, chrome.glow));
+                }
+            }
+            // Off screen or unfocused: the next one starts where it shows.
+            None => {
+                self.caret_glide = None;
+                self.line_glide = None;
+            }
+        }
+
+        // The ink still spreading.
+        self.ink
+            .retain(|drop| now.saturating_duration_since(drop.started) < motion::INK);
+        out.extend(
+            self.ink
+                .iter()
+                .map(|drop| motion::ink_drop(drop, caret_colour)),
+        );
+
+        // A heading jumped to, lit wherever it shows.
+        let flash = self.flash.filter(|flash| {
+            flash.tab == self.tab().id
+                && now.saturating_duration_since(flash.started) < motion::FLASH
+        });
+        self.flash = flash;
+        if let Some(flash) = flash {
+            for bounds in self.heading_bounds(flash.heading, cx) {
+                out.push(motion::flash(bounds, chrome.link, flash.id));
+            }
+        }
+
+        // The § beside the heading under the pointer.
+        if let Some(ix) = self.anchor.filter(|_| effects.heading_anchors) {
+            out.extend(self.render_anchor(ix, palette, cx));
+        }
+
+        // The outline's marker, over the row of the section being read.
+        if effects.outline_follow && self.outline_shown() {
+            let headings = &self.tab().headings;
+            let rows = self.outline_rows();
+            let marked = self
+                .current_heading(cx)
+                .and_then(|ix| outline::shown_for(headings, &rows, ix));
+            let laid_out = self.marked_row.get().filter(|(ix, _)| Some(*ix) == marked);
+            match (marked, laid_out, self.body_view.get()) {
+                (Some(ix), Some((_, row)), Some(body)) => {
+                    let inset = px(6.);
+                    let at = Bounds::new(
+                        point(row.left() + inset, row.top()),
+                        size(row.size.width - inset * 2., row.size.height),
+                    );
+                    let key = (self.tab().id, ix);
+                    let glide = motion::glide(
+                        &mut self.marker_glide,
+                        key,
+                        at,
+                        motion::MARKER_GLIDE,
+                        still,
+                        now,
+                    );
+                    moving |= glide.moving(now);
+                    let shown = glide.at(now);
+                    // Only inside the outline: rows scroll out of it.
+                    if shown.top() >= body.top() && shown.bottom() <= body.bottom() {
+                        out.push(motion::marker(shown, &chrome));
+                    }
+                }
+                // The marked row is laid out this frame; draw it next.
+                (Some(_), None, _) => window.request_animation_frame(),
+                _ => self.marker_glide = None,
+            }
+        }
+
+        if moving {
+            window.request_animation_frame();
+        }
+        out
+    }
+
+    /// Where heading `ix` of the tab on screen shows: its block in the page
+    /// (reading, or the split's preview) and its line in the source editor,
+    /// each clipped to the pane it is in.
+    fn heading_bounds(&self, ix: usize, cx: &App) -> Vec<Bounds<Pixels>> {
+        let tab = self.tab();
+        let Some(heading) = tab.headings.get(ix) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        let layout = self.layout();
+        if !self.editing || layout == ViewMode::Split {
+            let list = tab.preview.read(cx).list_state();
+            let lines = tab.previewed.lines().count();
+            let item = Self::preview_item(tab, list, heading.block, heading.line, lines);
+            if let Some(bounds) = item.and_then(|item| list.bounds_for_item(item)) {
+                found.push(bounds.intersect(&list.viewport_bounds()));
+            }
+        }
+        if self.editing && layout != ViewMode::Rendered {
+            let state = tab.editor.read(cx);
+            let start = state.text().line_start_offset(heading.line);
+            if let Some(line) = state.range_to_bounds(&(start..start)) {
+                let field = state.input_bounds();
+                let row = Bounds::new(
+                    point(field.left(), line.top()),
+                    size(field.size.width, line.size.height),
+                );
+                found.push(row.intersect(&field));
+            }
+        }
+        found.retain(|bounds| bounds.size.height > px(0.) && bounds.size.width > px(0.));
+        found
+    }
+
+    /// Heading `ix`'s §, beside its first line in the page; a click goes to
+    /// the heading.
+    fn render_anchor(
+        &self,
+        ix: usize,
+        palette: &theme::Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.editing && self.layout() != ViewMode::Split {
+            return None;
+        }
+        let tab = self.tab();
+        let heading = tab.headings.get(ix)?;
+        let list = tab.preview.read(cx).list_state();
+        if list.item_count() != tab.blocks.len() {
+            return None;
+        }
+        let bounds = list.bounds_for_item(heading.block)?;
+        let view = list.viewport_bounds();
+        if bounds.top() < view.top() || bounds.top() >= view.bottom() {
+            return None;
+        }
+        // The heading's first line, at its size on the design's scale.
+        let size_of =
+            palette.body_size(cx.theme().font_size) * palette.design.heading_scale(heading.level);
+        let line = size_of * 1.4;
+        let width = px(22.);
+        let anchor = div()
+            .id(("heading-anchor", ix))
+            .debug_selector(|| "heading-anchor".into())
+            .w(width)
+            .h(line)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(size_of * 0.8)
+            .text_color(palette.link)
+            .cursor_pointer()
+            .child("§")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.jump_to_heading(ix, window, cx);
+            }))
+            .with_animation(
+                ("anchor-in", ix),
+                Animation::new(motion::ANCHOR_IN).with_easing(motion::ease_out),
+                |this, t| this.opacity(0.8 * t),
+            );
+        Some(
+            deferred(
+                anchored()
+                    .position(point(bounds.left() - width - px(6.), bounds.top()))
+                    .child(anchor),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
+    /// The heading under `position` in the page, counting the margin left
+    /// of the text where its § shows.
+    fn heading_at(&self, position: Point<Pixels>, cx: &App) -> Option<usize> {
+        let tab = self.tab();
+        let list = tab.preview.read(cx).list_state();
+        if list.item_count() != tab.blocks.len() {
+            return None;
+        }
+        let view = list.viewport_bounds();
+        if !view.contains(&position) {
+            return None;
+        }
+        tab.headings.iter().position(|heading| {
+            list.bounds_for_item(heading.block).is_some_and(|bounds| {
+                position.y >= bounds.top()
+                    && position.y < bounds.bottom()
+                    && position.x >= bounds.left() - ANCHOR_REACH
+            })
+        })
+    }
+
+    fn on_page_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings.effects.heading_anchors {
+            return;
+        }
+        let anchor = self.heading_at(event.position, cx);
+        if anchor != self.anchor {
+            self.anchor = anchor;
+            cx.notify();
+        }
+    }
+
+    /// How far through the document the reader is, 0 to 1, in whatever
+    /// shows it; `None` while it all fits.
+    fn reading_progress(&self, cx: &App) -> Option<f32> {
+        let tab = self.tab();
+        match self.layout() {
+            ViewMode::Source => {
+                let top = top_visible_line(tab.editor.read(cx))?;
+                let lines = tab.editor.read(cx).text().lines_len();
+                (lines > 1).then(|| top as f32 / (lines - 1) as f32)
+            }
+            ViewMode::Rendered if self.editing => {
+                let blocks = tab.blocks.len();
+                let top = tab.rendered.read(cx).top_block();
+                (blocks > 1).then(|| top as f32 / (blocks - 1) as f32)
+            }
+            _ => {
+                let list = tab.preview.read(cx).list_state();
+                let max = list.max_offset_for_scrollbar().y;
+                (max > px(0.)).then(|| {
+                    let scrolled = -list.scroll_px_offset_for_scrollbar().y;
+                    (scrolled / max).clamp(0., 1.)
+                })
+            }
+        }
+    }
+
     /// Vim's mode, and the keys of a command being typed, in the corner of
     /// the pane being edited.
     fn render_vim_status(&self, cx: &App) -> Option<AnyElement> {
@@ -2725,6 +3361,9 @@ impl Smep {
     /// what is typed.
     fn render_vim_prompt(&self, cx: &App) -> Option<AnyElement> {
         let open = self.vim_prompt.as_ref()?;
+        // Opaque even on a translucent window: it covers the text under it.
+        let mut paper = cx.theme().background;
+        paper.a = 1.;
         Some(
             h_flex()
                 .debug_selector(|| "vim-prompt".into())
@@ -2735,7 +3374,7 @@ impl Smep {
                 .h(px(30.))
                 .px_3()
                 .gap_1()
-                .bg(cx.theme().background)
+                .bg(paper)
                 .border_t_1()
                 .border_color(cx.theme().border)
                 .font_family(cx.theme().mono_font_family.clone())
@@ -2786,7 +3425,16 @@ impl Render for Smep {
                 let _ = this.update(cx, |this, cx| this.sync_preview_scroll(cx));
             }
         };
-        let palette = self.preview_theme().resolve(cx.theme());
+        let palette = self.page_palette(cx);
+        let backdrop = if self.settings.effects.translucent {
+            BLUR
+        } else {
+            WindowBackgroundAppearance::Opaque
+        };
+        if self.backdrop != backdrop {
+            window.set_background_appearance(backdrop);
+            self.backdrop = backdrop;
+        }
         let text_size = cx.theme().font_size;
         let style = palette.text_view_style(palette.body_size(text_size));
         let tab = self.tab();
@@ -2818,6 +3466,22 @@ impl Render for Smep {
                 .px(margin)
                 .into_any_element(),
         };
+        // A page shown rises into place (the system's reduced motion shows
+        // it in place at once).
+        let body = if self.settings.effects.page_entrance {
+            div()
+                .relative()
+                .size_full()
+                .child(body)
+                .with_animation(
+                    ElementId::NamedInteger("page-in".into(), self.pages_shown),
+                    Animation::new(motion::PAGE_IN).with_easing(motion::ease_out),
+                    |page, t| page.opacity(t).top(motion::PAGE_RISE * (1. - t)),
+                )
+                .into_any_element()
+        } else {
+            body
+        };
         let preview_list = tab.preview.read(cx).list_state().clone();
         let preview = palette
             .page(div(), text_size)
@@ -2831,6 +3495,7 @@ impl Render for Smep {
                     this.open_theme_menu(event.position, window, cx);
                 }),
             )
+            .on_mouse_move(cx.listener(Self::on_page_mouse_move))
             // The wheel over the paper beside the text scrolls the text, as
             // anywhere in a reader's window.
             .on_scroll(move |event: &ScrollEvent, window, cx| {
@@ -2871,6 +3536,15 @@ impl Render for Smep {
             );
         let rendered_view = tab.rendered.clone();
 
+        let progress = self
+            .settings
+            .effects
+            .outline_follow
+            .then(|| self.reading_progress(cx))
+            .flatten()
+            .map(|fraction| motion::progress_bar(fraction, &self.chrome_palette(&palette, cx)));
+        let effects = self.render_effects(&palette, window, cx);
+        let body_view = self.body_view.clone();
         let plus = self.render_plus(window, cx);
         let vim_cursor = self.render_vim_cursor(window, cx);
         let vim_status = self.render_vim_status(cx);
@@ -2965,17 +3639,25 @@ impl Render for Smep {
                 .child(title_bar)
                 .children(tab_bar)
                 .child(
-                    h_flex().flex_1().min_h_0().w_full().child(outline).child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(content)
-                            .children(vim_status)
-                            .children(vim_prompt),
-                    ),
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .on_prepaint(move |bounds, _, _| body_view.set(Some(bounds)))
+                        .child(outline)
+                        .child(
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .child(content)
+                                .children(progress)
+                                .children(vim_status)
+                                .children(vim_prompt),
+                        ),
                 )
+                .children(effects)
                 .children(plus)
                 .children(vim_cursor)
                 .children(menu),
@@ -3000,8 +3682,10 @@ mod tests {
     use crate::insert::{self, BlockKind};
     use crate::io::Document;
     use crate::keymap::{Open, Save};
+    use crate::motion::{self, Effect, Effects};
     use crate::settings::{Settings, TextWidth, ViewMode};
     use crate::theme::PreviewTheme;
+    use gpui_kit::component::ActiveTheme as _;
 
     /// `cmd-…` on macOS, `ctrl-…` elsewhere, as in the key bindings.
     fn primary(keys: &str) -> String {
@@ -5812,6 +6496,389 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "rst");
         assert!(cx.windows().is_empty(), "the last tab closed the window");
+    }
+
+    // ---- Themes that dress the window, and the effects ----
+
+    fn markdown(text: &str) -> Document {
+        Document {
+            path: None,
+            text: text.to_string(),
+            format: PreviewFormat::Markdown,
+            origin: None,
+        }
+    }
+
+    fn hex(colour: gpui_kit::Hsla) -> String {
+        crate::theme::hex(colour)
+    }
+
+    /// Draw, deliver what waits for the next frame (tests have no frame
+    /// loop), and draw what that changed.
+    fn frame(cx: &mut VisualTestContext) {
+        draw(cx);
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        draw(cx);
+    }
+
+    fn shown(selector: &'static str, cx: &mut VisualTestContext) -> bool {
+        frame(cx);
+        cx.debug_bounds(selector).is_some()
+    }
+
+    fn set_effect(smep: &Entity<Smep>, effect: Effect, on: bool, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| smep.update(cx, |this, cx| this.set_effect(effect, on, cx)));
+    }
+
+    fn set_theme(smep: &Entity<Smep>, theme: PreviewTheme, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| smep.update(cx, |this, cx| this.set_preview_theme(theme, cx)));
+    }
+
+    fn gradient_accent(cx: &mut VisualTestContext) -> bool {
+        cx.update(|_, cx| {
+            let primary = &cx.theme().tokens.primary;
+            primary.background != gpui_kit::Background::from(primary.color)
+        })
+    }
+
+    /// A long document with three headings, read.
+    const SECTIONS: &str = "# One\n\npara\n\n## Two\n\npara\n\n## Three\n\npara\n";
+
+    fn long_sections() -> String {
+        let filler = "Some text in a paragraph.\n\n".repeat(30);
+        format!("# One\n\n{filler}## Two\n\n{filler}## Three\n\n{filler}")
+    }
+
+    #[gpui_kit::test]
+    fn a_new_theme_dresses_the_window_and_an_old_one_keeps_paper(cx: &mut TestAppContext) {
+        let (smep, cx) = open_reading(
+            cx,
+            markdown(SECTIONS),
+            Settings {
+                effects: Effects {
+                    crossfade: false,
+                    ..Effects::default()
+                },
+                ..Settings::default()
+            },
+        );
+        draw(cx);
+        let paper = cx.update(|_, cx| hex(cx.theme().background));
+        assert!(!gradient_accent(cx), "Paper's accent is one colour");
+
+        for theme in [
+            PreviewTheme::Aurora,
+            PreviewTheme::MistGlass,
+            PreviewTheme::Ink,
+        ] {
+            set_theme(&smep, theme, cx);
+            let palette = theme.palette().unwrap();
+            let (background, foreground, dark) = cx.update(|_, cx| {
+                let t = cx.theme();
+                (hex(t.background), hex(t.foreground), t.mode.is_dark())
+            });
+            assert_eq!(background, hex(palette.background), "{theme:?}");
+            assert_eq!(foreground, hex(palette.foreground), "{theme:?}");
+            assert_eq!(dark, palette.dark, "{theme:?}");
+            // Ink is the one new theme without a second accent.
+            assert_eq!(gradient_accent(cx), palette.accent2.is_some(), "{theme:?}");
+        }
+        // An old theme: Paper's window again, its own page.
+        set_theme(&smep, PreviewTheme::Sepia, cx);
+        assert_eq!(cx.update(|_, cx| hex(cx.theme().background)), paper);
+        assert!(!gradient_accent(cx));
+
+        // Without the accents' effect the new theme's accent is one colour.
+        set_theme(&smep, PreviewTheme::NeonDusk, cx);
+        assert!(gradient_accent(cx));
+        set_effect(&smep, Effect::Accents, false, cx);
+        assert!(!gradient_accent(cx));
+        let palette = cx.update(|_, cx| smep.read(cx).palette(cx));
+        assert_eq!((palette.accent2, palette.glow), (None, false));
+    }
+
+    #[gpui_kit::test]
+    fn a_theme_fades_in_and_ends_on_the_theme(cx: &mut TestAppContext) {
+        let (smep, cx) = open_reading(cx, markdown(SECTIONS), Settings::default());
+        draw(cx);
+        let paper = cx.update(|_, cx| hex(cx.theme().background));
+        set_theme(&smep, PreviewTheme::Phosphor, cx);
+        let target = hex(PreviewTheme::Phosphor.palette().unwrap().background);
+        // At first the colours are still the last theme's.
+        assert_eq!(cx.update(|_, cx| hex(cx.theme().background)), paper);
+        cx.executor().advance_clock(motion::FADE / 2);
+        cx.run_until_parked();
+        let half = cx.update(|_, cx| hex(cx.theme().background));
+        assert!(half != paper && half != target, "half way: {half}");
+        assert!(cx.read(|cx| smep.read(cx).fade.is_some()));
+        cx.executor().advance_clock(motion::FADE);
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| hex(cx.theme().background)), target);
+        assert!(cx.read(|cx| smep.read(cx).fade.is_none()));
+        assert!(gradient_accent(cx), "the full dress at the end");
+
+        // Re-dressing for something else ends a fade at once.
+        set_theme(&smep, PreviewTheme::Blueprint, cx);
+        assert!(cx.read(|cx| smep.read(cx).fade.is_some()));
+        set_effect(&smep, Effect::Translucent, true, cx);
+        assert!(cx.read(|cx| smep.read(cx).fade.is_none()));
+        let backdrop_dark = cx.read(|cx| smep.read(cx).system_dark);
+        let glass = motion::on_backdrop(PreviewTheme::Blueprint.palette().unwrap(), backdrop_dark);
+        let background = cx.update(|_, cx| cx.theme().background);
+        assert_eq!(hex(background.opacity(1.)), hex(glass.background));
+        assert!(
+            (background.a - glass.glass).abs() < 0.01,
+            "{}",
+            background.a
+        );
+
+        // Reduced motion: the theme at once, no fade.
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        set_theme(&smep, PreviewTheme::Aurora, cx);
+        assert!(cx.read(|cx| smep.read(cx).fade.is_none()));
+        // Crossfade off: the same.
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        set_effect(&smep, Effect::Crossfade, false, cx);
+        set_theme(&smep, PreviewTheme::Ink, cx);
+        assert!(cx.read(|cx| smep.read(cx).fade.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn translucency_turns_the_window_to_glass_and_back(cx: &mut TestAppContext) {
+        let (smep, cx) = open_reading(cx, markdown(SECTIONS), Settings::default());
+        draw(cx);
+        let opaque = gpui_kit::WindowBackgroundAppearance::Opaque;
+        assert_eq!(cx.read(|cx| smep.read(cx).backdrop), opaque);
+        set_effect(&smep, Effect::Translucent, true, cx);
+        draw(cx);
+        assert_eq!(cx.read(|cx| smep.read(cx).backdrop), super::BLUR);
+        assert!(cx.update(|_, cx| cx.theme().background.a) < 1.);
+        set_effect(&smep, Effect::Translucent, false, cx);
+        draw(cx);
+        assert_eq!(cx.read(|cx| smep.read(cx).backdrop), opaque);
+        assert_eq!(cx.update(|_, cx| cx.theme().background.a), 1.);
+    }
+
+    #[gpui_kit::test]
+    fn the_cursor_glows_and_its_line_is_lit(cx: &mut TestAppContext) {
+        let (smep, cx) = open(cx, "one\ntwo\nthree");
+        draw(cx);
+        assert!(shown("caret-glow", cx));
+        assert!(shown("line-band", cx));
+        let band = cx.debug_bounds("line-band").unwrap();
+        let glow = cx.debug_bounds("caret-glow").unwrap();
+        assert!(band.size.width > glow.size.width * 10., "the whole line");
+        set_effect(&smep, Effect::CaretGlow, false, cx);
+        assert!(!shown("caret-glow", cx));
+        assert!(shown("line-band", cx));
+        set_effect(&smep, Effect::LineGlide, false, cx);
+        assert!(!shown("line-band", cx));
+        // Reading: no cursor, nothing drawn for it.
+        set_effect(&smep, Effect::CaretGlow, true, cx);
+        cx.update(|window, cx| smep.update(cx, |this, cx| this.set_editing(false, window, cx)));
+        assert!(!shown("caret-glow", cx));
+    }
+
+    #[gpui_kit::test]
+    fn typing_drops_ink_that_dries(cx: &mut TestAppContext) {
+        let (smep, cx) = open(cx, "");
+        draw(cx);
+        cx.simulate_input("ab");
+        assert!(shown("ink-drop", cx));
+        let drops = cx.read(|cx| smep.read(cx).ink.len());
+        assert!((1..=motion::INK_DROPS).contains(&drops), "{drops}");
+        cx.executor().advance_clock(motion::INK);
+        assert!(!shown("ink-drop", cx), "dried");
+        // Many keys: never more than the cap at once.
+        cx.simulate_input(&"x".repeat(motion::INK_DROPS * 2));
+        draw(cx);
+        assert!(cx.read(|cx| smep.read(cx).ink.len()) <= motion::INK_DROPS);
+        // Off, or reduced motion: none.
+        cx.executor().advance_clock(motion::INK);
+        set_effect(&smep, Effect::Ink, false, cx);
+        cx.simulate_input("c");
+        assert!(!shown("ink-drop", cx));
+        set_effect(&smep, Effect::Ink, true, cx);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.simulate_input("d");
+        assert!(!shown("ink-drop", cx));
+        assert_eq!(
+            value(&editor(&smep, cx), cx).len(),
+            2 + motion::INK_DROPS * 2 + 2
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_jump_flashes_the_heading_then_fades(cx: &mut TestAppContext) {
+        let (smep, cx) = open_reading(cx, markdown(&long_sections()), Settings::default());
+        draw(cx);
+        cx.update(|window, cx| smep.update(cx, |this, cx| this.jump_to_heading(2, window, cx)));
+        draw(cx);
+        assert!(shown("jump-flash", cx));
+        let flash = cx.debug_bounds("jump-flash").unwrap();
+        let block = cx.read(|cx| {
+            let tab = smep.read(cx).tab();
+            let list = tab.preview.read(cx).list_state();
+            list.bounds_for_item(tab.headings[2].block).unwrap()
+        });
+        assert_eq!(flash.top(), block.top(), "over the heading");
+        cx.executor().advance_clock(motion::FLASH);
+        assert!(!shown("jump-flash", cx));
+        set_effect(&smep, Effect::JumpFlash, false, cx);
+        cx.update(|window, cx| smep.update(cx, |this, cx| this.jump_to_heading(0, window, cx)));
+        assert!(!shown("jump-flash", cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_outline_marks_the_section_and_a_bar_shows_the_way_through(cx: &mut TestAppContext) {
+        let (smep, cx) = open_reading(cx, markdown(&long_sections()), Settings::default());
+        draw(cx);
+        assert!(shown("outline-marker", cx));
+        assert!(shown("progress-bar", cx));
+        let start = cx.debug_bounds("progress-bar").unwrap().size.width;
+        let marker = cx.debug_bounds("outline-marker").unwrap();
+        cx.update(|window, cx| smep.update(cx, |this, cx| this.jump_to_heading(2, window, cx)));
+        // The marker glides down to the third row, the bar grows.
+        frame(cx);
+        cx.executor().advance_clock(motion::MARKER_GLIDE);
+        frame(cx);
+        let moved = cx.debug_bounds("outline-marker").unwrap();
+        assert!(moved.top() > marker.top(), "{moved:?} below {marker:?}");
+        let later = cx.debug_bounds("progress-bar").unwrap().size.width;
+        assert!(later > start, "{later:?} > {start:?}");
+        set_effect(&smep, Effect::OutlineFollow, false, cx);
+        assert!(!shown("outline-marker", cx));
+        assert!(!shown("progress-bar", cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_heading_under_the_pointer_shows_its_anchor(cx: &mut TestAppContext) {
+        let (smep, cx) = open_reading(cx, markdown(&long_sections()), Settings::default());
+        draw(cx);
+        let block = cx.read(|cx| {
+            let tab = smep.read(cx).tab();
+            let list = tab.preview.read(cx).list_state();
+            list.bounds_for_item(tab.headings[0].block).unwrap()
+        });
+        cx.simulate_mouse_move(block.center(), None, Default::default());
+        assert!(shown("heading-anchor", cx));
+        let anchor = cx.debug_bounds("heading-anchor").unwrap();
+        assert!(anchor.right() <= block.left(), "left of the text");
+        assert_eq!(anchor.top(), block.top());
+        // A click on it goes to the heading.
+        cx.simulate_click(anchor.center(), Default::default());
+        draw(cx);
+        assert_eq!(cx.read(|cx| smep.read(cx).current_heading(cx)), Some(0));
+        // Off the headings, or the effect off: none.
+        set_effect(&smep, Effect::HeadingAnchors, false, cx);
+        cx.simulate_mouse_move(block.center(), None, Default::default());
+        assert!(!shown("heading-anchor", cx));
+    }
+
+    /// Where the first heading's block is painted.
+    fn first_block_top(smep: &Entity<Smep>, cx: &mut VisualTestContext) -> gpui_kit::Pixels {
+        cx.read(|cx| {
+            let tab = smep.read(cx).tab();
+            let list = tab.preview.read(cx).list_state();
+            list.bounds_for_item(tab.headings[0].block).unwrap().top()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_page_rises_into_place_when_shown(cx: &mut TestAppContext) {
+        for on in [true, false] {
+            let (smep, cx) = open_reading(
+                cx,
+                markdown(SECTIONS),
+                Settings {
+                    effects: Effects {
+                        page_entrance: on,
+                        ..Effects::default()
+                    },
+                    ..Settings::default()
+                },
+            );
+            draw(cx);
+            let first = first_block_top(&smep, cx);
+            cx.executor().advance_clock(motion::PAGE_IN);
+            frame(cx);
+            let settled = first_block_top(&smep, cx);
+            let risen = first - settled;
+            if on {
+                assert!(
+                    (risen - motion::PAGE_RISE).abs() < gpui_kit::px(1.),
+                    "risen {risen:?}"
+                );
+            } else {
+                assert_eq!(risen, gpui_kit::px(0.));
+            }
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_active_tab_is_underlined_in_the_themes_gradient(cx: &mut TestAppContext) {
+        let (smep, cx) = open_reading(
+            cx,
+            markdown(SECTIONS),
+            Settings {
+                preview_theme: PreviewTheme::Aurora,
+                ..Settings::default()
+            },
+        );
+        cx.update(|window, cx| {
+            smep.update(cx, |this, cx| {
+                this.add_documents(vec![markdown("# Second")], window, cx)
+            })
+        });
+        let gradients = |cx: &mut VisualTestContext| {
+            frame(cx);
+            cx.update(|window, _| {
+                window
+                    .painted_quads()
+                    .iter()
+                    .filter(|quad| quad.background.as_solid().is_none())
+                    .map(|quad| (quad.bounds.origin.y.0, quad.bounds.size.height.0))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let with = gradients(cx);
+        set_effect(&smep, Effect::Accents, false, cx);
+        let without = gradients(cx);
+        let underline: Vec<_> = with.iter().filter(|q| !without.contains(q)).collect();
+        assert_eq!(underline.len(), 1, "{with:?} / {without:?}");
+        // Scene bounds are in scaled pixels.
+        let scale = cx.update(|window, _| window.scale_factor());
+        let (top, height) = (underline[0].0 / scale, underline[0].1 / scale);
+        assert!(
+            height <= 2. && top < 80.,
+            "a thin line in the tab bar: {top} {height}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn every_effect_off_draws_nothing_extra(cx: &mut TestAppContext) {
+        let (smep, cx) = open_with(
+            cx,
+            markdown(&long_sections()),
+            Settings {
+                effects: Effects::NONE,
+                ..Settings::default()
+            },
+        );
+        draw(cx);
+        cx.simulate_input("x");
+        cx.update(|window, cx| smep.update(cx, |this, cx| this.jump_to_heading(1, window, cx)));
+        for selector in [
+            "caret-glow",
+            "line-band",
+            "ink-drop",
+            "jump-flash",
+            "outline-marker",
+            "progress-bar",
+            "heading-anchor",
+        ] {
+            assert!(!shown(selector, cx), "{selector}");
+        }
     }
 
     #[test]

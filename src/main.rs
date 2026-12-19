@@ -20,6 +20,7 @@ mod insert;
 mod instance;
 mod io;
 mod keymap;
+mod motion;
 mod outline;
 mod rendered;
 mod settings;
@@ -55,9 +56,10 @@ Options:
   --typst [THEME]  Print the Typst preamble an exported PDF is typeset with
 
 THEME is a preview theme (book, book-dark, paper, paper-dark, github,
-newsprint, night, sepia, solarized-light, solarized-dark); book when left
-out. Saved as export.css or export.typ in smep's config directory, the
-printed text replaces the built-in one for every export.";
+newsprint, night, sepia, solarized-light, solarized-dark, aurora,
+neon-dusk, phosphor, mist-glass, ink, blueprint); book when left out.
+Saved as export.css or export.typ in smep's config directory, the printed
+text replaces the built-in one for every export.";
 
 /// A GUI-subsystem process gets no console of its own. When a terminal
 /// started smep, attach to the terminal's, so `--version`, `--help` and the
@@ -244,4 +246,20 @@ fn main() {
         })
         .detach();
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_help_names_every_theme_an_export_can_take() {
+        let words: Vec<&str> = crate::USAGE
+            .split(|c: char| !(c.is_ascii_lowercase() || c == '-'))
+            .collect();
+        for theme in crate::theme::ALL {
+            if theme.palette().is_some() {
+                let name = theme.name();
+                assert!(words.contains(&name), "{name} missing from --help");
+            }
+        }
+    }
 }

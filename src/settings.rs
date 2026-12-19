@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::motion::Effects;
 use crate::theme::PreviewTheme;
 
 /// Overrides the config directory (mostly for tests and portable setups).
@@ -97,6 +98,8 @@ pub struct Settings {
     pub outline_depth: u8,
     /// Whether the editors take Vim's keys (Normal, Insert, Visual modes).
     pub vim_mode: bool,
+    /// The effects that are on (a table: it goes after the plain keys).
+    pub effects: Effects,
     /// Where these settings live; `None` means they are never written.
     #[serde(skip)]
     pub path: Option<PathBuf>,
@@ -112,6 +115,7 @@ impl Default for Settings {
             text_width: TextWidth::default(),
             outline_depth: crate::outline::ALL_LEVELS,
             vim_mode: false,
+            effects: Effects::default(),
             path: None,
         }
     }
@@ -202,7 +206,8 @@ mod tests {
         settings.save().unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap().trim(),
-            "preview_theme = \"night\"\nview_mode = \"split\"\nmenu_bar = true\noutline_folded = false\ntext_width = \"medium\"\noutline_depth = 6\nvim_mode = false"
+            "preview_theme = \"night\"\nview_mode = \"split\"\nmenu_bar = true\noutline_folded = false\ntext_width = \"medium\"\noutline_depth = 6\nvim_mode = false\n\n\
+             [effects]\ncrossfade = true\ntranslucent = false\naccents = true\ncaret_glow = true\nline_glide = true\nink = true\noutline_follow = true\njump_flash = true\npage_entrance = true\nheading_anchors = true"
         );
         assert_eq!(Settings::load_from(path.clone()), settings);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -218,6 +223,14 @@ mod tests {
         assert_eq!(settings.text_width, TextWidth::Medium);
         assert_eq!(settings.outline_depth, 6, "every level");
         assert!(!settings.vim_mode, "Vim mode is asked for");
+        assert_eq!(settings.effects, Effects::default(), "files before 0.1.21");
+        let settings: Settings =
+            toml::from_str("[effects]\ntranslucent = true\nink = false\n").unwrap();
+        assert!(settings.effects.translucent && !settings.effects.ink);
+        assert!(
+            settings.effects.crossfade,
+            "a key not written keeps its default"
+        );
         let settings: Settings = toml::from_str("outline_depth = 2\nvim_mode = true\n").unwrap();
         assert_eq!(settings.outline_depth, 2);
         assert!(settings.vim_mode);

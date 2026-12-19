@@ -29,7 +29,7 @@ use markdown::ParseOptions;
 use markdown::mdast::{AlignKind, Node};
 
 use crate::convert::LineStart;
-use crate::theme::{self, CODE_LEADING, CODE_SCALE, Design, Palette};
+use crate::theme::{self, CODE_LEADING, CODE_SCALE, Design, Face, Palette};
 
 /// The user's own stylesheet for HTML pages, in the config directory.
 pub const STYLESHEET_FILE: &str = "export.css";
@@ -289,7 +289,11 @@ fn blog_stylesheet(palette: &Palette) -> String {
 .code pre{margin:0;border:0;border-radius:0;box-shadow:inset 0 2px 6px rgb(0 0 0/.07)}\n\
 .code-head{border-bottom:1px solid rgb(0 0 0/.16)}\n"
     };
-    let body_font = if palette.serif { CSS_SERIF } else { CSS_SANS };
+    let body_font = match palette.face {
+        Face::Sans => CSS_SANS,
+        Face::Serif => CSS_SERIF,
+        Face::Mono => CSS_MONO,
+    };
     format!(
         "/* smep: the {name} look. Save a copy as export.css in smep's config directory to make it your own. */\n\
 :root{{color-scheme:{scheme};--paper:{paper};--paper-dim:{wash};--ink:{ink};--ink-soft:{soft};--ink-faint:{faint};--line:{line};--accent:{accent};--accent-soft:{soft_accent};--code-bg:{code_bg};--code-surface:{surface};--code-head-bg:{rail};--code-frame:{frame};--font-body:{body_font};--font-serif:{CSS_SERIF};--font-mono:{CSS_MONO}}}\n\
@@ -531,10 +535,10 @@ fn blog_preamble(palette: &Palette) -> String {
         )
     };
     let radius = if palette.dark { pt(10.) } else { pt(12.) };
-    let body_fonts = if palette.serif {
-        SERIF_FONTS
-    } else {
-        SANS_FONTS
+    let body_fonts = match palette.face {
+        Face::Sans => SANS_FONTS,
+        Face::Serif => SERIF_FONTS,
+        Face::Mono => CODE_FONTS,
     };
     format!(
         "// smep: the {name} look. Save a copy as export.typ in smep's config directory to make it your own.\n\

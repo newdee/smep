@@ -4,7 +4,10 @@
 //! ink on paper, light or dark with the system, the look of dfine-blog's
 //! "墨色编辑部" (warm white or near-black paper, grey inks, one accent,
 //! cinnabar). They are gpui-kit theme configs in `assets/themes/paper.json`,
-//! installed by [`install`].
+//! installed by [`install`]. Six themes (Aurora, Neon Dusk, Phosphor, Mist
+//! Glass, Ink, Blueprint) dress the whole window instead: their window is
+//! generated from the palette and [`Chrome`] ([`PreviewTheme::chrome_config`])
+//! and put on by [`apply_chrome`].
 //!
 //! The rendered Markdown can wear a look of its own, a [`PreviewTheme`];
 //! by default it follows the application's light or dark in Book. A theme
@@ -26,10 +29,11 @@
 //! renderer has a hook for.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
 use gpui_kit::App;
 use gpui_kit::base::text::TextViewStyle;
-use gpui_kit::component::{Theme, ThemeRegistry};
+use gpui_kit::component::{Theme, ThemeConfig, ThemeMode, ThemeRegistry};
 use gpui_kit::{
     BoxShadow, FontFallbacks, FontWeight, HighlightStyle, Hsla, Pixels, Rgba, StyleRefinement,
     Styled, hsla, px, relative, rems, rgb,
@@ -74,7 +78,8 @@ pub const PAPER_DARK: &str = "Paper Dark";
 
 /// Make Paper the application's light theme and Paper Dark its dark one,
 /// and give the text system Book's serif. Call once after `gpui_kit::init`;
-/// `Theme::sync_system_appearance` then picks the one the system asks for.
+/// the window then dresses itself with [`apply_chrome`]: Paper as the
+/// system asks, or the window of a theme that has its own.
 pub fn install(cx: &mut App) {
     cx.text_system()
         .add_fonts(BOOK_FONTS.iter().map(|&font| Cow::Borrowed(font)).collect())
@@ -114,10 +119,23 @@ pub enum PreviewTheme {
     Sepia,
     SolarizedLight,
     SolarizedDark,
+    // The themes below dress the whole window, not only the page.
+    /// Teal and violet light over a night sky.
+    Aurora,
+    /// Pink neon and amber over a violet dusk.
+    NeonDusk,
+    /// A green phosphor terminal, set in monospace.
+    Phosphor,
+    /// Frosted glass in a morning mist, blue and cyan.
+    MistGlass,
+    /// Ink on rice paper, a book's page with a cinnabar seal.
+    Ink,
+    /// White and sky blue on a drafting blue.
+    Blueprint,
 }
 
 /// Every theme, in menu order.
-pub const ALL: [PreviewTheme; 11] = [
+pub const ALL: [PreviewTheme; 17] = [
     PreviewTheme::System,
     PreviewTheme::Book,
     PreviewTheme::BookDark,
@@ -129,6 +147,12 @@ pub const ALL: [PreviewTheme; 11] = [
     PreviewTheme::Sepia,
     PreviewTheme::SolarizedLight,
     PreviewTheme::SolarizedDark,
+    PreviewTheme::Aurora,
+    PreviewTheme::NeonDusk,
+    PreviewTheme::Phosphor,
+    PreviewTheme::MistGlass,
+    PreviewTheme::Ink,
+    PreviewTheme::Blueprint,
 ];
 
 /// The colours and type of one theme, named after the blog's tokens where
@@ -161,11 +185,45 @@ pub struct Palette {
     pub code_rail: Hsla,
     /// Hairlines: table rows, the quote's edge, the rule under h2.
     pub border: Hsla,
-    /// A serif body (Georgia) in the Blog design; Book is always serif.
-    pub serif: bool,
+    /// The body's face in the Blog design; Book is always its serif.
+    pub face: Face,
     pub dark: bool,
+    /// A second accent the first runs into, where the window draws a
+    /// gradient (the progress bar, the outline's marker, the active tab's
+    /// underline); `None` for a theme with one accent.
+    pub accent2: Option<Hsla>,
+    /// Whether the accents glow: a soft light around the code board, the
+    /// progress bar and the cursor.
+    pub glow: bool,
+    /// How much of the paper stays when the window is translucent; the rest
+    /// shows the desktop through the system's blur.
+    pub glass: f32,
     pub design: Design,
 }
+
+/// The face of running text in the Blog design.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Face {
+    Sans,
+    /// Georgia (DejaVu Serif on Linux).
+    Serif,
+    /// The platform's monospace, a terminal's page.
+    Mono,
+}
+
+/// A translucent window keeps this much of a light or dark paper, for the
+/// themes that set no amount of their own.
+const GLASS_LIGHT: f32 = 0.86;
+const GLASS_DARK: f32 = 0.8;
+
+/// The monospace face of [`Face::Mono`], one each platform has.
+const MONO_FONT: &str = if cfg!(target_os = "macos") {
+    "Menlo"
+} else if cfg!(target_os = "windows") {
+    "Consolas"
+} else {
+    "DejaVu Sans Mono"
+};
 
 /// The type a theme is set in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +298,12 @@ impl PreviewTheme {
             Self::Sepia => "Sepia",
             Self::SolarizedLight => "Solarized Light",
             Self::SolarizedDark => "Solarized Dark",
+            Self::Aurora => "Aurora",
+            Self::NeonDusk => "Neon Dusk",
+            Self::Phosphor => "Phosphor",
+            Self::MistGlass => "Mist Glass",
+            Self::Ink => "Ink",
+            Self::Blueprint => "Blueprint",
         }
     }
 
@@ -257,6 +321,12 @@ impl PreviewTheme {
             Self::Sepia => "sepia",
             Self::SolarizedLight => "solarized-light",
             Self::SolarizedDark => "solarized-dark",
+            Self::Aurora => "aurora",
+            Self::NeonDusk => "neon-dusk",
+            Self::Phosphor => "phosphor",
+            Self::MistGlass => "mist-glass",
+            Self::Ink => "ink",
+            Self::Blueprint => "blueprint",
         }
     }
 
@@ -273,8 +343,45 @@ impl PreviewTheme {
             Self::PaperDark => Self::Paper,
             Self::Night => Self::Github,
             Self::SolarizedDark => Self::SolarizedLight,
+            // The night themes print on the morning's frosted glass, the
+            // one light theme of their kind (cool, sans, two accents).
+            Self::Aurora | Self::NeonDusk | Self::Phosphor | Self::Blueprint => Self::MistGlass,
             other => other,
         }
+    }
+
+    /// The colours the window takes for a theme that dresses it all, past
+    /// the page's palette; `None` for a theme that dresses only the page
+    /// (the window stays in Paper).
+    pub fn chrome(self) -> Option<Chrome> {
+        let hex = |value: u32| -> Hsla { rgb(value).into() };
+        let (heading, emphasis, code, link, mark, caret) = match self {
+            Self::Aurora => (0x7dd3fc, 0xf0abfc, 0xfcd34d, 0x5eead4, 0x5b6b8c, 0x5eead4),
+            Self::NeonDusk => (0xff79c6, 0xffd166, 0x7af0ff, 0xff4fa3, 0x7a5a95, 0xffb347),
+            Self::Phosphor => (0x39ff88, 0xd4ff7a, 0x00d1ff, 0x7affc1, 0x2f6b45, 0x39ff88),
+            Self::MistGlass => (0x3046d6, 0xb0388c, 0x0f7d8c, 0x4f6bff, 0xa3abc0, 0x4f6bff),
+            Self::Ink => (0x26241f, 0x7a4a2a, 0x8a5a2b, 0xb5402a, 0xb5402a, 0xb5402a),
+            Self::Blueprint => (0xffffff, 0xffd27a, 0x9fe3ff, 0x7cc4ff, 0x6f9fd4, 0xffffff),
+            _ => return None,
+        };
+        Some(Chrome {
+            heading: hex(heading),
+            emphasis: hex(emphasis),
+            code: hex(code),
+            link: hex(link),
+            mark: hex(mark),
+            caret: hex(caret),
+        })
+    }
+
+    /// The application theme of a theme that dresses the whole window,
+    /// made from its palette and [`Self::chrome`] in gpui-kit's theme
+    /// format (the keys of `assets/themes/paper.json`).
+    pub fn chrome_config(self) -> Option<ThemeConfig> {
+        let chrome = self.chrome()?;
+        let palette = self.palette()?;
+        let value = chrome_json(self.label(), &palette, &chrome);
+        Some(serde_json::from_value(value).expect("a generated theme is valid"))
     }
 
     /// The fixed palette, or `None` for the theme that follows the app.
@@ -299,8 +406,11 @@ impl PreviewTheme {
                 code_frame: hex(0xf1eee8),
                 code_rail: hex(0xf1eee8),
                 border: hex(0xe4e1da),
-                serif: true,
+                face: Face::Serif,
                 dark: false,
+                accent2: None,
+                glow: false,
+                glass: GLASS_LIGHT,
                 design: Design::Book,
             },
             // A book's page in a warm dark, lighter than the window around
@@ -319,8 +429,11 @@ impl PreviewTheme {
                 code_frame: hex(0x26231f),
                 code_rail: hex(0x26231f),
                 border: hex(0x36322b),
-                serif: true,
+                face: Face::Serif,
                 dark: true,
+                accent2: None,
+                glow: false,
+                glass: GLASS_DARK,
                 design: Design::Book,
             },
             // The blog's light paper (src/styles/tokens.css): ink #1a1a18
@@ -339,8 +452,11 @@ impl PreviewTheme {
                 code_frame: hex(0xcfccc4),
                 code_rail: hex(0xeceae4),
                 border: hex(0xe4e1da),
-                serif: false,
+                face: Face::Sans,
                 dark: false,
+                accent2: None,
+                glow: false,
+                glass: GLASS_LIGHT,
                 design: Design::Blog,
             },
             // The blog's dark paper: ink #c1bfba on #121212, a brighter
@@ -359,8 +475,11 @@ impl PreviewTheme {
                 code_frame: hex(0x2b2a28),
                 code_rail: hex(0x171716),
                 border: hex(0x2b2a28),
-                serif: false,
+                face: Face::Sans,
                 dark: true,
+                accent2: None,
+                glow: false,
+                glass: GLASS_DARK,
                 design: Design::Blog,
             },
             Self::Github => Palette {
@@ -376,8 +495,11 @@ impl PreviewTheme {
                 code_frame: hex(0xd1d9e0),
                 code_rail: hex(0xeaeef2),
                 border: hex(0xd1d9e0),
-                serif: false,
+                face: Face::Sans,
                 dark: false,
+                accent2: None,
+                glow: false,
+                glass: GLASS_LIGHT,
                 design: Design::Blog,
             },
             Self::Newsprint => Palette {
@@ -393,8 +515,11 @@ impl PreviewTheme {
                 code_frame: hex(0xc9c8c3),
                 code_rail: hex(0xe7e6e1),
                 border: hex(0xc9c8c3),
-                serif: true,
+                face: Face::Serif,
                 dark: false,
+                accent2: None,
+                glow: false,
+                glass: GLASS_LIGHT,
                 design: Design::Blog,
             },
             Self::Night => Palette {
@@ -410,8 +535,11 @@ impl PreviewTheme {
                 code_frame: hex(0x4b5259),
                 code_rail: hex(0x2e3236),
                 border: hex(0x4b5259),
-                serif: false,
+                face: Face::Sans,
                 dark: true,
+                accent2: None,
+                glow: false,
+                glass: GLASS_DARK,
                 design: Design::Blog,
             },
             Self::Sepia => Palette {
@@ -427,8 +555,11 @@ impl PreviewTheme {
                 code_frame: hex(0xd0bf98),
                 code_rail: hex(0xeadfc3),
                 border: hex(0xd9c9a3),
-                serif: true,
+                face: Face::Serif,
                 dark: false,
+                accent2: None,
+                glow: false,
+                glass: GLASS_LIGHT,
                 design: Design::Blog,
             },
             Self::SolarizedLight => Palette {
@@ -444,8 +575,11 @@ impl PreviewTheme {
                 code_frame: hex(0xd6cfb8),
                 code_rail: hex(0xeee8d5),
                 border: hex(0xd6cfb8),
-                serif: false,
+                face: Face::Sans,
                 dark: false,
+                accent2: None,
+                glow: false,
+                glass: GLASS_LIGHT,
                 design: Design::Blog,
             },
             Self::SolarizedDark => Palette {
@@ -461,8 +595,136 @@ impl PreviewTheme {
                 code_frame: hex(0x0f4a5a),
                 code_rail: hex(0x01303b),
                 border: hex(0x0f4a5a),
-                serif: false,
+                face: Face::Sans,
                 dark: true,
+                accent2: None,
+                glow: false,
+                glass: GLASS_DARK,
+                design: Design::Blog,
+            },
+            // The themes that dress the whole window: the demo's colours
+            // (smep-demos/theme-motion.html), the translucent ones there
+            // laid over their paper here.
+            Self::Aurora => Palette {
+                name,
+                background: hex(0x0b1020),
+                foreground: hex(0xdfe6f5),
+                muted: hex(0x8a96b3),
+                faint: hex(0x4d5878),
+                link: hex(0x5eead4),
+                wash: hex(0x111831),
+                code_background: hex(0x161d36),
+                code_surface: hex(0x070c1d),
+                code_frame: hex(0x202637),
+                code_rail: hex(0x070c1d),
+                border: hex(0x202637),
+                face: Face::Sans,
+                dark: true,
+                accent2: Some(hex(0xa78bfa)),
+                glow: true,
+                glass: 0.6,
+                design: Design::Blog,
+            },
+            Self::NeonDusk => Palette {
+                name,
+                background: hex(0x170c24),
+                foreground: hex(0xf6e9ff),
+                muted: hex(0xb39cc9),
+                faint: hex(0x6e5686),
+                link: hex(0xff4fa3),
+                wash: hex(0x1e1130),
+                code_background: hex(0x26163b),
+                code_surface: hex(0x10081a),
+                code_frame: hex(0x3e1e40),
+                code_rail: hex(0x10081a),
+                border: hex(0x3e1e40),
+                face: Face::Sans,
+                dark: true,
+                accent2: Some(hex(0xffb347)),
+                glow: true,
+                glass: 0.64,
+                design: Design::Blog,
+            },
+            Self::Phosphor => Palette {
+                name,
+                background: hex(0x050a07),
+                foreground: hex(0xb8f7c8),
+                muted: hex(0x6fa27e),
+                faint: hex(0x2f5a3c),
+                link: hex(0x39ff88),
+                wash: hex(0x08120c),
+                code_background: hex(0x0c1c12),
+                code_surface: hex(0x020503),
+                code_frame: hex(0x0d311c),
+                code_rail: hex(0x020503),
+                border: hex(0x0d311c),
+                face: Face::Mono,
+                dark: true,
+                accent2: Some(hex(0x00d1ff)),
+                glow: true,
+                glass: 0.8,
+                design: Design::Blog,
+            },
+            Self::MistGlass => Palette {
+                name,
+                background: hex(0xf4f6fb),
+                foreground: hex(0x1d2433),
+                muted: hex(0x556079),
+                faint: hex(0x9aa3b8),
+                link: hex(0x4f6bff),
+                wash: hex(0xeaeef7),
+                code_background: hex(0xe6eaf5),
+                code_surface: hex(0xfbfcfe),
+                code_frame: hex(0xd3d8e6),
+                code_rail: hex(0xe6eaf5),
+                border: hex(0xdfe2eb),
+                face: Face::Sans,
+                dark: false,
+                accent2: Some(hex(0x00b3c7)),
+                glow: true,
+                glass: 0.52,
+                design: Design::Blog,
+            },
+            // A book's page in ink: Book's type, the cinnabar of a seal
+            // running into the ink.
+            Self::Ink => Palette {
+                name,
+                background: hex(0xf6f3ea),
+                foreground: hex(0x26241f),
+                muted: hex(0x6b665b),
+                faint: hex(0xa59f91),
+                link: hex(0xb5402a),
+                wash: hex(0xefebe0),
+                code_background: hex(0xebe6da),
+                code_surface: hex(0xefebe0),
+                code_frame: hex(0xefebe0),
+                code_rail: hex(0xefebe0),
+                border: hex(0xdddad2),
+                face: Face::Serif,
+                dark: false,
+                accent2: Some(hex(0x26241f)),
+                glow: false,
+                glass: 0.88,
+                design: Design::Book,
+            },
+            Self::Blueprint => Palette {
+                name,
+                background: hex(0x0c2747),
+                foreground: hex(0xe6f1ff),
+                muted: hex(0x9cc0e8),
+                faint: hex(0x4f7aa8),
+                link: hex(0x7cc4ff),
+                wash: hex(0x0f2d52),
+                code_background: hex(0x12345c),
+                code_surface: hex(0x081e38),
+                code_frame: hex(0x2d4a70),
+                code_rail: hex(0x081e38),
+                border: hex(0x2d4a70),
+                face: Face::Sans,
+                dark: true,
+                accent2: Some(hex(0xffffff)),
+                glow: true,
+                glass: 0.78,
                 design: Design::Blog,
             },
         })
@@ -630,29 +892,38 @@ impl Palette {
             .pt(body * 2.4)
             .pb(body)
             .px(body * 1.2);
+        // A theme whose accents glow lights the board from below.
+        let glow = self.glow_color().map(|light| {
+            BoxShadow::new(px(0.), px(8. * scale), light)
+                .blur_radius(px(30. * scale))
+                .spread_radius(px(-12. * scale))
+        });
         if self.dark {
             let frame = px(CODE_FRAME_DARK * scale);
+            let mut shadows =
+                vec![BoxShadow::new(px(0.), px(CODE_TOP_EDGE * scale), self.link).inset()];
+            shadows.extend(glow);
             board
                 .border_t(px(0.))
                 .border_r(frame)
                 .border_b(frame)
                 .border_l(frame)
                 .rounded(px(10. * scale))
-                .shadow(vec![
-                    BoxShadow::new(px(0.), px(CODE_TOP_EDGE * scale), self.link).inset(),
-                ])
+                .shadow(shadows)
         } else {
+            let mut shadows = vec![
+                BoxShadow::new(px(0.), px(0.), hsla(0., 0., 0., 0.08)).spread_radius(px(1.)),
+                BoxShadow::new(px(0.), px(2. * scale), hsla(60. / 360., 0.04, 0.1, 0.06))
+                    .blur_radius(px(8. * scale)),
+                BoxShadow::new(px(0.), px(2. * scale), hsla(0., 0., 0., 0.07))
+                    .blur_radius(px(6. * scale))
+                    .inset(),
+            ];
+            shadows.extend(glow);
             board
                 .border(px(CODE_FRAME_LIGHT * scale))
                 .rounded(px(12. * scale))
-                .shadow(vec![
-                    BoxShadow::new(px(0.), px(0.), hsla(0., 0., 0., 0.08)).spread_radius(px(1.)),
-                    BoxShadow::new(px(0.), px(2. * scale), hsla(60. / 360., 0.04, 0.1, 0.06))
-                        .blur_radius(px(8. * scale)),
-                    BoxShadow::new(px(0.), px(2. * scale), hsla(0., 0., 0., 0.07))
-                        .blur_radius(px(6. * scale))
-                        .inset(),
-                ])
+                .shadow(shadows)
         }
     }
 
@@ -689,15 +960,258 @@ impl Palette {
         if self.design == Design::Book {
             return Some(BOOK_FONT);
         }
-        if !self.serif {
-            return None;
+        match self.face {
+            Face::Sans => None,
+            Face::Serif => Some(if cfg!(target_os = "linux") {
+                "DejaVu Serif"
+            } else {
+                "Georgia"
+            }),
+            Face::Mono => Some(MONO_FONT),
         }
-        Some(if cfg!(target_os = "linux") {
-            "DejaVu Serif"
-        } else {
-            "Georgia"
-        })
     }
+
+    /// The second accent, or the accent itself in a theme with one.
+    pub fn accent_end(&self) -> Hsla {
+        self.accent2.unwrap_or(self.link)
+    }
+
+    /// The light the accents glow with, or `None` in a theme whose accents
+    /// do not glow.
+    pub fn glow_color(&self) -> Option<Hsla> {
+        self.glow
+            .then(|| self.link.opacity(if self.dark { 0.55 } else { 0.4 }))
+    }
+
+    /// The palette `amount` of the way from `self` to `to`: every colour
+    /// mixed, the rest (type, design, flags) `to`'s.
+    pub fn mix(&self, to: &Palette, amount: f32) -> Palette {
+        let m = |from: Hsla, to: Hsla| mix(from, to, amount);
+        Palette {
+            background: m(self.background, to.background),
+            foreground: m(self.foreground, to.foreground),
+            muted: m(self.muted, to.muted),
+            faint: m(self.faint, to.faint),
+            link: m(self.link, to.link),
+            wash: m(self.wash, to.wash),
+            code_background: m(self.code_background, to.code_background),
+            code_surface: m(self.code_surface, to.code_surface),
+            code_frame: m(self.code_frame, to.code_frame),
+            code_rail: m(self.code_rail, to.code_rail),
+            border: m(self.border, to.border),
+            accent2: to.accent2.map(|end| m(self.accent_end(), end)),
+            ..*to
+        }
+    }
+}
+
+/// `amount` of the way from `from` to `to` (0 to 1), mixed in RGB: a mix
+/// in HSL would swing through the hues between.
+pub fn mix(from: Hsla, to: Hsla, amount: f32) -> Hsla {
+    let (a, b) = (Rgba::from(from), Rgba::from(to));
+    let t = amount.clamp(0., 1.);
+    let lerp = |x: f32, y: f32| x + (y - x) * t;
+    Rgba {
+        r: lerp(a.r, b.r),
+        g: lerp(a.g, b.g),
+        b: lerp(a.b, b.b),
+        a: lerp(a.a, b.a),
+    }
+    .into()
+}
+
+/// What a theme that dresses the whole window adds to its palette: the
+/// colours of the Markdown the editor highlights, and the cursor's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Chrome {
+    pub heading: Hsla,
+    pub emphasis: Hsla,
+    /// Code, inline and fenced.
+    pub code: Hsla,
+    /// A link's text.
+    pub link: Hsla,
+    /// Markup's marks: a thematic break, list and quote markers.
+    pub mark: Hsla,
+    pub caret: Hsla,
+}
+
+/// A colour as gpui-kit's theme files write it: `#rrggbbaa`.
+fn css(colour: Hsla) -> String {
+    let alpha = (Rgba::from(colour).a.clamp(0., 1.) * 255.).round() as u8;
+    format!("{}{alpha:02x}", hex(colour))
+}
+
+/// The application theme of a whole-window theme, in the shape of
+/// `assets/themes/paper.json`: the window's colours derived from the
+/// palette (bars a step off the paper, the accent for the primary
+/// colour, selection and focus), the editor's from `chrome`.
+fn chrome_json(name: &str, palette: &Palette, chrome: &Chrome) -> serde_json::Value {
+    let c = |colour: Hsla| css(colour);
+    let tint = |colour: Hsla, alpha: f32| css(colour.opacity(alpha));
+    let (bg, fg, accent) = (palette.background, palette.foreground, palette.link);
+    let (wash, border, muted, faint) = (palette.wash, palette.border, palette.muted, palette.faint);
+    let bar = if palette.dark {
+        mix(bg, fg, 0.04)
+    } else {
+        wash
+    };
+    let popover = if palette.dark {
+        mix(bg, fg, 0.07)
+    } else {
+        gpui_kit::white()
+    };
+    // The states and the base colours: Paper's on light paper, brighter
+    // ones that read on dark.
+    let [red, green, blue, yellow, magenta, cyan] = if palette.dark {
+        [0xf87171, 0x34d399, 0x60a5fa, 0xfbbf24, 0xf472b6, 0x22d3ee]
+    } else {
+        [0xc3423f, 0x046641, 0x035fa0, 0x815501, 0xb50165, 0x036470]
+    }
+    .map(|value| c(rgb(value).into()));
+    let on_state = c(if palette.dark { bg } else { gpui_kit::white() });
+    let style = |colour: Hsla| serde_json::json!({ "color": c(colour) });
+    let colors: serde_json::Map<String, serde_json::Value> = [
+        ("background", c(bg)),
+        ("foreground", c(fg)),
+        ("muted.background", c(wash)),
+        ("muted.foreground", c(muted)),
+        ("accent.background", c(wash)),
+        ("accent.foreground", c(fg)),
+        ("border", c(border)),
+        ("input.border", c(border)),
+        ("ring", tint(accent, 0.5)),
+        ("drag.border", c(accent)),
+        ("drop_target.background", tint(accent, 0.14)),
+        ("caret", c(chrome.caret)),
+        ("selection.background", c(accent)),
+        ("title_bar.background", c(bar)),
+        ("title_bar.border", c(border)),
+        ("status_bar.background", c(bar)),
+        ("status_bar.border", c(border)),
+        ("window.border", c(border)),
+        ("popover.background", c(popover)),
+        ("popover.foreground", c(fg)),
+        ("primary.background", c(accent)),
+        ("primary.active.background", c(mix(accent, bg, 0.2))),
+        ("primary.hover.background", c(mix(accent, fg, 0.15))),
+        ("primary.foreground", c(bg)),
+        ("secondary.background", c(wash)),
+        ("secondary.active.background", c(border)),
+        ("secondary.hover.background", c(mix(wash, border, 0.5))),
+        ("secondary.foreground", c(fg)),
+        ("link", c(accent)),
+        ("link.active", c(mix(accent, fg, 0.2))),
+        ("link.hover", c(mix(accent, fg, 0.2))),
+        ("list.background", c(bg)),
+        ("list.active.background", tint(accent, 0.15)),
+        ("list.active.border", c(accent)),
+        ("list.even.background", c(wash)),
+        ("list.head.background", c(bar)),
+        ("list.hover.background", c(wash)),
+        ("scrollbar.background", tint(bg, 0.)),
+        ("scrollbar.thumb.background", tint(faint, 0.6)),
+        ("scrollbar.thumb.hover.background", c(faint)),
+        ("skeleton.background", c(wash)),
+        ("switch.background", c(border)),
+        ("danger.background", red.clone()),
+        ("danger.foreground", on_state.clone()),
+        ("success.background", green.clone()),
+        ("success.foreground", on_state.clone()),
+        ("warning.background", yellow.clone()),
+        ("warning.foreground", on_state.clone()),
+        ("info.background", cyan.clone()),
+        ("info.foreground", on_state),
+        (
+            "overlay",
+            if palette.dark {
+                "#00000066".to_string()
+            } else {
+                tint(fg, 0.1)
+            },
+        ),
+        ("base.red", red.clone()),
+        ("base.red.light", red),
+        ("base.green", green.clone()),
+        ("base.green.light", green),
+        ("base.blue", blue.clone()),
+        ("base.blue.light", blue),
+        ("base.yellow", yellow.clone()),
+        ("base.yellow.light", yellow),
+        ("base.magenta", magenta.clone()),
+        ("base.magenta.light", magenta),
+        ("base.cyan", cyan.clone()),
+        ("base.cyan.light", cyan),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_string(), value.into()))
+    .collect();
+    serde_json::json!({
+        "name": name,
+        "mode": if palette.dark { "dark" } else { "light" },
+        "colors": colors,
+        "highlight": {
+            "editor.foreground": c(fg),
+            "editor.background": c(bg),
+            "editor.active_line.background": c(wash),
+            "editor.line_number": c(faint),
+            "editor.active_line_number": c(fg),
+            "editor.invisible": tint(faint, 0.4),
+            "syntax": {
+                "title": { "color": c(chrome.heading), "font_weight": 600 },
+                "emphasis": { "color": c(chrome.emphasis), "font_style": "italic" },
+                "emphasis.strong": { "font_weight": 700 },
+                "string": style(chrome.code),
+                "text.literal": style(chrome.code),
+                "text.code.span": style(chrome.code),
+                "link_text": style(chrome.link),
+                "link_uri": { "color": c(muted), "font_style": "italic" },
+                "comment": style(faint),
+                "punctuation": style(chrome.mark),
+                "keyword": style(palette.accent_end()),
+                "function": style(accent),
+                "type": style(chrome.code),
+                "number": style(chrome.emphasis),
+                "constant": style(chrome.emphasis),
+                "boolean": style(chrome.emphasis),
+                "property": style(fg),
+                "variable": style(fg),
+                "tag": style(accent),
+                "attribute": style(chrome.emphasis)
+            }
+        }
+    })
+}
+
+/// Dress the application for `preview`: in the window of a theme that has
+/// one ([`PreviewTheme::chrome_config`]), else in Paper, dark when
+/// `system_dark` (the system's appearance) says so.
+pub fn apply_chrome(preview: PreviewTheme, system_dark: bool, cx: &mut App) {
+    let (light, dark, mode) = match preview.chrome_config() {
+        Some(config) => {
+            let mode = config.mode;
+            let config = Rc::new(config);
+            (config.clone(), config, mode)
+        }
+        None => {
+            let themes = ThemeRegistry::global(cx).themes();
+            let mode = if system_dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            (
+                themes[PAPER_LIGHT].clone(),
+                themes[PAPER_DARK].clone(),
+                mode,
+            )
+        }
+    };
+    {
+        let theme = Theme::global_mut(cx);
+        theme.light_theme = light;
+        theme.dark_theme = dark;
+    }
+    Theme::change(mode, None, cx);
 }
 
 /// Book's headings set their lines close: a heading that wraps stays one
@@ -804,7 +1318,8 @@ mod tests {
             .filter_map(PreviewTheme::palette)
             .filter(|palette| palette.design == Design::Book)
             .collect();
-        assert_eq!(books.len(), 2, "Book and Book Dark");
+        let names: Vec<_> = books.iter().map(|palette| palette.name).collect();
+        assert_eq!(names, ["Book", "Book Dark", "Ink"]);
         for palette in books {
             let name = palette.name;
             // Newsreader, CJK from the Song faces, a size up, a reader's
@@ -1000,20 +1515,28 @@ mod tests {
             assert_eq!(board.border_color, Some(palette.code_frame));
             assert_eq!(board.text.font_size, Some((px(16.) * 0.85).into()));
             assert_eq!(board.padding.top, Some((px(16.) * 2.4).into()));
+            // A theme whose accents glow lights the board from below: one
+            // shadow more, the last, outside the board, in the accent.
+            let shadows = board.box_shadow.as_ref().unwrap();
+            let glows = usize::from(palette.glow);
+            if let Some(glow) = shadows.last().filter(|_| palette.glow) {
+                assert!(!glow.inset, "{theme:?}");
+                assert_eq!(Some(glow.color), palette.glow_color());
+                assert!(glow.blur_radius > px(0.));
+            }
             if palette.dark {
                 // A hairline frame, its top edge a line of the accent.
                 assert_eq!(board.border_widths.left, Some(px(1.).into()));
                 assert_eq!(board.border_widths.top, Some(px(0.).into()));
-                let edge = board.box_shadow.as_ref().unwrap();
-                assert_eq!(edge.len(), 1, "{theme:?}");
-                assert!(edge[0].inset);
-                assert_eq!(edge[0].offset.y, px(2.));
-                assert_eq!(edge[0].color, palette.link, "{theme:?}");
+                assert_eq!(shadows.len(), 1 + glows, "{theme:?}");
+                assert!(shadows[0].inset);
+                assert_eq!(shadows[0].offset.y, px(2.));
+                assert_eq!(shadows[0].color, palette.link, "{theme:?}");
             } else {
                 // A whiteboard's thick frame.
                 assert_eq!(board.border_widths.top, Some(px(5.).into()));
                 assert_eq!(board.corner_radii.top_left, Some(px(12.).into()));
-                assert_eq!(board.box_shadow.as_ref().map(Vec::len), Some(3));
+                assert_eq!(shadows.len(), 3 + glows, "{theme:?}");
             }
             assert_eq!(
                 style.inline_code().background_color,
@@ -1141,6 +1664,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_new_themes_dress_every_part_paper_dresses() {
+        let raw: serde_json::Value = serde_json::from_str(PAPER_THEMES).unwrap();
+        let paper_keys: Vec<&String> = raw["themes"][0]["colors"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
+        let dressed: Vec<_> = ALL.into_iter().filter(|t| t.chrome().is_some()).collect();
+        assert_eq!(
+            dressed,
+            [
+                PreviewTheme::Aurora,
+                PreviewTheme::NeonDusk,
+                PreviewTheme::Phosphor,
+                PreviewTheme::MistGlass,
+                PreviewTheme::Ink,
+                PreviewTheme::Blueprint
+            ]
+        );
+        for theme in dressed {
+            let palette = theme.palette().unwrap();
+            let chrome = theme.chrome().unwrap();
+            let json = chrome_json(theme.label(), &palette, &chrome);
+            let written = json["colors"].as_object().unwrap();
+            let config = theme.chrome_config().unwrap();
+            assert_eq!(config.name.as_ref(), theme.label());
+            assert_eq!(config.mode.is_dark(), palette.dark, "{theme:?}");
+            let parsed = serde_json::to_value(&config.colors).unwrap();
+            for key in &paper_keys {
+                assert!(
+                    written.contains_key(*key),
+                    "{theme:?} leaves {key} to the default"
+                );
+            }
+            for key in written.keys() {
+                assert!(
+                    parsed.get(key).is_some_and(|v| !v.is_null()),
+                    "{theme:?}: {key:?} is not a key of the theme schema"
+                );
+            }
+            assert_eq!(
+                config.colors.background.as_deref(),
+                Some(css(palette.background).as_str()),
+                "{theme:?}"
+            );
+            assert!(config.highlight.is_some(), "{theme:?}: syntax colours");
+        }
+        // The old themes have no window of their own: Paper's.
+        assert!(PreviewTheme::Sepia.chrome_config().is_none());
+        assert!(PreviewTheme::System.chrome_config().is_none());
     }
 
     #[gpui_kit::test]

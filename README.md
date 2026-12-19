@@ -74,10 +74,16 @@ preview are built on gpui-kit and GPUI, which are themselves young.
 - A menu of blocks (headings, lists, task list, quote, code block, table,
   divider, image, link) wherever you ask for it: type `/` on an empty line,
   click the `+` beside one, click below the end of the text, or right-click.
-- Preview themes (Book and Book Dark, Paper and Paper Dark, GitHub,
+- Themes (Book and Book Dark, Paper and Paper Dark, GitHub,
   Newsprint, Night, Sepia, Solarized Light/Dark, or System, which is Book
-  light or dark with the system): right-click the preview or the rendered
-  document. The choice is remembered in
+  light or dark with the system), and six that dress the whole window, the
+  title bar, outline and editor too: Aurora (teal into violet on deep
+  night), Neon Dusk (pink neon and amber on violet), Phosphor (a green
+  terminal in monospace), Mist Glass (light, cool, made for the
+  translucent window), Ink (ink and vermilion on rice paper, set as a book)
+  and Blueprint (white lines on blueprint blue). Pick one under View, Theme,
+  or right-click the preview or the rendered document. The choice is
+  remembered in
   `settings.toml` under the platform config directory (`~/.config/smep`,
   `~/Library/Application Support/smep`, `%APPDATA%\smep`, or
   `$SMEP_CONFIG_DIR`).
@@ -144,6 +150,19 @@ preview are built on gpui-kit and GPUI, which are themselves young.
   the PDF add what the window cannot draw yet: cinnabar marks before h3 and
   h4, the quote on a wash under a cinnabar 「, the faded section break,
   framed images.
+- Effects (View, Effects, or the right-click menu; each one on or off,
+  remembered): a theme fades into the next; the cursor glows and its line
+  is lit, both gliding after it; ink drops spread from the cursor as you
+  type; a heading flashes after a jump to it; the outline's marker glides
+  to the section being read, with a reading-progress bar along the top of
+  the page; a page rises into place when it opens or its tab comes up; a
+  § beside the heading under the pointer goes to it; and the new themes'
+  accents run as a gradient (the active tab's underline, the outline's
+  marker, the progress bar) with a glow under code. All on by default but
+  one: Translucent Window, which lets the desktop show through a frosted
+  window (Mica on Windows, the blur on macOS and on Linux compositors that
+  have one). With the system's "reduce motion" on, nothing moves: no fade,
+  no ink, no flash, and the marks go straight to their place.
 - One static binary, no web view, no Electron.
 
 ## Keys
