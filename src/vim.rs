@@ -3621,8 +3621,9 @@ mod tests {
 
     #[test]
     fn keystrokes_map_to_keys() {
-        let key =
-            |spec: &str| Key::from_keystroke(&Keystroke::parse(spec).unwrap().with_simulated_ime());
+        let key = |spec: &'static str| {
+            Key::from_keystroke(&Keystroke::parse(spec).unwrap().with_simulated_ime())
+        };
         assert_eq!(key("j"), Some(Key::Char('j')));
         assert_eq!(key("shift-g"), Some(Key::Char('G')));
         assert_eq!(key("$"), Some(Key::Char('$')));

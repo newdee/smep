@@ -26,8 +26,10 @@ mod settings;
 mod theme;
 mod vim;
 
+use std::cell::Cell;
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use futures::StreamExt as _;
 use gpui_kit::assets::Assets;
@@ -201,7 +203,7 @@ fn main() {
         // The window draws its own title bar (menus, document name, window
         // controls); the platform frame is hidden.
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(1200.), px(800.)), cx)),
+            window_bounds: Some(WindowBounds::centered(None, size(px(1200.), px(800.)), cx)),
             #[cfg(target_os = "linux")]
             window_decorations: Some(WindowDecorations::Client),
             // The desktop matches the window to `smep.desktop` (and its
@@ -211,19 +213,25 @@ fn main() {
         };
 
         cx.spawn(async move |cx| {
-            let mut smep = None;
+            // The builder runs when the window opens, after this function
+            // has handed it over, so it leaves the view here.
+            let built = Rc::new(Cell::new(None));
             let window = cx
-                .open_window(options, |window, cx| {
-                    let view = cx.new(|cx| {
-                        let mut smep = app::Smep::new(first, settings, window, cx);
-                        smep.add_documents(rest, window, cx);
-                        smep
-                    });
-                    smep = Some(view.clone());
-                    cx.new(|cx| Root::new(view, window, cx))
+                .open_window(options, {
+                    let built = built.clone();
+                    move |window, cx| {
+                        let view = cx.new(|cx| {
+                            let mut smep = app::Smep::new(first, settings, window, cx);
+                            smep.add_documents(rest, window, cx);
+                            smep
+                        });
+                        built.set(Some(view.clone()));
+                        cx.new(|cx| Root::new(view, window, cx))
+                    }
                 })
+                .await
                 .expect("failed to open the smep window");
-            let smep = smep.expect("the window builder ran");
+            let smep = built.take().expect("the window builder ran");
 
             while let Some(paths) = requested.next().await {
                 let opened = window.update(cx, |_, window, cx| {

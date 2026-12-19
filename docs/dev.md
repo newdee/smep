@@ -1,7 +1,8 @@
 # Developing smep
 
-smep is a single crate on top of [gpui-kit](https://github.com/longbridge/gpui-kit),
-which pins Zed's GPUI (`gpui-pre`) from crates.io. There are no git dependencies,
+smep is a single crate on top of [gpui-kit](https://github.com/longbridge/gpui-kit)
+1.0, which builds on Zed's GPUI as published on crates.io (`gpui` 0.3). There are
+no git dependencies,
 so `cargo install smep` and `cargo build` work from a plain checkout.
 
 ## Toolchain

@@ -60,7 +60,7 @@ and text files as Markdown, exporting the document as a PDF or an HTML
 page, the frameless window with its view modes, in-place editing in the
 rendered view, opening files from the OS, a Homebrew formula, and typing
 that stays smooth in large documents. Expect rough edges; the editor and
-preview are built on gpui-kit and gpui-pre, which are themselves young.
+preview are built on gpui-kit and GPUI, which are themselves young.
 
 ## What it does
 

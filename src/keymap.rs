@@ -41,26 +41,33 @@ pub const CONTEXT: &str = "Smep";
 
 const MAC: bool = cfg!(target_os = "macos");
 
-/// `cmd` on macOS, `ctrl` elsewhere.
-fn primary(keys: &str) -> String {
-    format!("{}-{keys}", if MAC { "cmd" } else { "ctrl" })
+/// `keys` after `cmd` on macOS, after `ctrl` elsewhere (gpui binds only
+/// `'static` key text).
+macro_rules! primary {
+    ($keys:literal) => {
+        if MAC {
+            concat!("cmd-", $keys)
+        } else {
+            concat!("ctrl-", $keys)
+        }
+    };
 }
 
 pub fn init(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new(&primary("o"), Open, Some(CONTEXT)),
-        KeyBinding::new(&primary("shift-o"), Import, Some(CONTEXT)),
-        KeyBinding::new(&primary("s"), Save, Some(CONTEXT)),
-        KeyBinding::new(&primary("shift-s"), SaveAs, Some(CONTEXT)),
-        KeyBinding::new(&primary("shift-e"), ExportPdf, Some(CONTEXT)),
-        KeyBinding::new(&primary("shift-m"), ToggleMenuBar, Some(CONTEXT)),
-        KeyBinding::new(&primary("e"), ToggleEditing, Some(CONTEXT)),
-        KeyBinding::new(&primary("1"), ViewSource, Some(CONTEXT)),
-        KeyBinding::new(&primary("2"), ViewSplit, Some(CONTEXT)),
-        KeyBinding::new(&primary("3"), ViewRendered, Some(CONTEXT)),
-        KeyBinding::new(&primary("shift-l"), ToggleOutline, Some(CONTEXT)),
-        KeyBinding::new(&primary("t"), NewTab, Some(CONTEXT)),
-        KeyBinding::new(&primary("w"), CloseTab, Some(CONTEXT)),
+        KeyBinding::new(primary!("o"), Open, Some(CONTEXT)),
+        KeyBinding::new(primary!("shift-o"), Import, Some(CONTEXT)),
+        KeyBinding::new(primary!("s"), Save, Some(CONTEXT)),
+        KeyBinding::new(primary!("shift-s"), SaveAs, Some(CONTEXT)),
+        KeyBinding::new(primary!("shift-e"), ExportPdf, Some(CONTEXT)),
+        KeyBinding::new(primary!("shift-m"), ToggleMenuBar, Some(CONTEXT)),
+        KeyBinding::new(primary!("e"), ToggleEditing, Some(CONTEXT)),
+        KeyBinding::new(primary!("1"), ViewSource, Some(CONTEXT)),
+        KeyBinding::new(primary!("2"), ViewSplit, Some(CONTEXT)),
+        KeyBinding::new(primary!("3"), ViewRendered, Some(CONTEXT)),
+        KeyBinding::new(primary!("shift-l"), ToggleOutline, Some(CONTEXT)),
+        KeyBinding::new(primary!("t"), NewTab, Some(CONTEXT)),
+        KeyBinding::new(primary!("w"), CloseTab, Some(CONTEXT)),
         KeyBinding::new("ctrl-tab", NextTab, Some(CONTEXT)),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some(CONTEXT)),
     ]);

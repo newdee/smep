@@ -428,33 +428,11 @@ fn preview_state(
 /// The first buffer line the editor currently renders, once it has laid
 /// out. `None` before the first layout.
 ///
-/// The editor lays out only the rows on screen. `range_to_bounds` maps every
-/// offset above them to the first rendered line, the rendered lines to
-/// increasing tops, and everything below to `None`. So the first rendered
-/// line is the last one that still reports the same top as line 0, found by
-/// binary search. This holds with soft wrap, where display rows and buffer
-/// lines differ.
+/// The editor reports its first visible display row; the display map turns
+/// it into a buffer line, which differs from it under soft wrap and folds.
 fn top_visible_line(state: &EditorState) -> Option<usize> {
-    let text = state.text();
-    let lines = text.lines_len();
-    if lines == 0 {
-        return Some(0);
-    }
-    let top_of = |row: usize| {
-        let offset = text.line_start_offset(row);
-        state.range_to_bounds(&(offset..offset)).map(|b| b.top())
-    };
-    let first_top = top_of(0)?;
-    let (mut last_same, mut beyond) = (0, lines);
-    while last_same + 1 < beyond {
-        let mid = (last_same + beyond) / 2;
-        if top_of(mid) == Some(first_top) {
-            last_same = mid;
-        } else {
-            beyond = mid;
-        }
-    }
-    Some(last_same)
+    let top_row = state.visible_row_range()?.start;
+    Some(state.display_map().display_row_to_buffer_line(top_row))
 }
 
 impl Smep {
@@ -2855,7 +2833,7 @@ impl Render for Smep {
             )
             // The wheel over the paper beside the text scrolls the text, as
             // anywhere in a reader's window.
-            .on_scroll_wheel(move |event: &ScrollWheelEvent, window, cx| {
+            .on_scroll(move |event: &ScrollEvent, window, cx| {
                 if preview_list.viewport_bounds().contains(&event.position) {
                     return;
                 }
@@ -3217,6 +3195,41 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_top_line_under_soft_wrap_is_a_buffer_line(cx: &mut TestAppContext) {
+        // Every paragraph wraps into several display rows, so the first
+        // display row on screen is far below the first buffer line on it.
+        let long = "word ".repeat(120);
+        let text: String = (1..=200).map(|n| format!("{n} {long}\n\n")).collect();
+        let (smep, cx) = open(cx, &text);
+        let editor = editor(&smep, cx);
+        draw(cx);
+        cx.update(|_, cx| {
+            editor.update(cx, |state, cx| {
+                state.set_scroll_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-5000.)), cx)
+            });
+        });
+        draw(cx);
+        draw(cx);
+
+        // The top line is the buffer line that owns the first display row on
+        // screen: checked through the inverse map, line → its rows.
+        let (top, display_row, rows) = cx.read(|cx| {
+            let state = editor.read(cx);
+            let top = super::top_visible_line(state).expect("laid out");
+            let display_row = state.visible_row_range().unwrap().start;
+            let rows = state.display_map().buffer_line_to_display_row_range(top);
+            (top, display_row, rows)
+        });
+        assert!(display_row > top, "rows {display_row} wrap past line {top}");
+        assert!(top > 0, "scrolled");
+        let rows = rows.expect("the line is shown");
+        assert!(
+            rows.contains(&display_row),
+            "line {top} has rows {rows:?}, the screen starts at row {display_row}"
+        );
+    }
+
+    #[gpui_kit::test]
     fn the_initial_text_is_the_preview_source(cx: &mut TestAppContext) {
         let (smep, cx) = open(cx, "- one\n- two");
         let editor = editor(&smep, cx);
@@ -3541,7 +3554,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn the_text_runs_in_a_column_and_the_wheel_beside_it_scrolls(cx: &mut TestAppContext) {
-        use gpui_kit::{ScrollDelta, ScrollWheelEvent};
+        use gpui_kit::{ScrollDelta, ScrollEvent};
         let text: String = (1..=200).map(|n| format!("Paragraph {n}\n\n")).collect();
         let document = Document {
             path: None,
@@ -3576,7 +3589,7 @@ mod tests {
         assert_eq!(list.logical_scroll_top().item_ix, 0);
 
         // The wheel over the paper beside the text scrolls the text.
-        cx.simulate_event(ScrollWheelEvent {
+        cx.simulate_event(ScrollEvent {
             position: point(bounds.left() - px(10.), bounds.center().y),
             delta: ScrollDelta::Pixels(point(px(0.), px(-600.))),
             ..Default::default()
