@@ -22,7 +22,7 @@ Released after acceptance (rounds 8–10 of `phase24.md`), on the user's "继续
 | `smep-v0.1.21-x86_64-linux.tar.gz` | 33,297,674 bytes |
 | `smep-v0.1.21-x86_64-windows.zip` | 28,304,260 bytes |
 
-About 1.5–3 MB larger than 0.1.20 in each artifact (gpui 0.3 and the effects).
+Larger than 0.1.20: macOS +3.3 MB, Linux +1.9 MB, Windows +1.5 MB (gpui 0.3 and the effects).
 
 ## Homebrew tap
 
