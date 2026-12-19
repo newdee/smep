@@ -231,6 +231,12 @@ mod tests {
             settings.effects.crossfade,
             "a key not written keeps its default"
         );
+        // An effect from a later version is ignored, not an error.
+        let settings: Settings = toml::from_str("[effects]\nsparkles = true\n").unwrap();
+        assert_eq!(settings.effects, Effects::default());
+        // A wrong type is a malformed file, as for every other key.
+        assert!(toml::from_str::<Settings>("effects = 3\n").is_err());
+        assert!(toml::from_str::<Settings>("[effects]\nink = \"yes\"\n").is_err());
         let settings: Settings = toml::from_str("outline_depth = 2\nvim_mode = true\n").unwrap();
         assert_eq!(settings.outline_depth, 2);
         assert!(settings.vim_mode);

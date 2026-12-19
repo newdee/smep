@@ -952,9 +952,11 @@ impl Smep {
     /// over (`set_view_mode`).
     fn show_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.insert_menu = None;
-        // The page shown rises into place; the § of the last one goes.
+        // The page shown rises into place; the marks on the last one (its
+        // §, its ink) go with it.
         self.pages_shown += 1;
         self.anchor = None;
+        self.ink.clear();
         // A command line belongs to the editor it was opened from.
         self.close_vim_prompt(false, window, cx);
         if self.editing {
@@ -2111,8 +2113,23 @@ impl Smep {
     /// The outline: the document's headings, indented by level, the one the
     /// document is at marked (or the folded section holding it). A click
     /// goes there; the triangle before a section folds what it holds.
-    fn render_outline(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.current_heading(cx);
+    /// The outline's rows and the one marked (the section being read, or
+    /// the row its folded section shows under): worked out once a frame
+    /// for the outline and its marker.
+    fn outline_marks(&self, cx: &App) -> (Vec<outline::Row>, Option<usize>) {
+        let rows = self.outline_rows();
+        let marked = self
+            .current_heading(cx)
+            .and_then(|ix| outline::shown_for(&self.tab().headings, &rows, ix));
+        (rows, marked)
+    }
+
+    fn render_outline(
+        &self,
+        rows: Vec<outline::Row>,
+        marked: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let (foreground, muted, accent, hover, border, background) = (
             theme.foreground,
@@ -2123,8 +2140,6 @@ impl Smep {
             theme.title_bar,
         );
         let headings = &self.tab().headings;
-        let rows = self.outline_rows();
-        let marked = current.and_then(|ix| outline::shown_for(headings, &rows, ix));
         let marked_row = self.marked_row.clone();
         let this = cx.weak_entity();
         let entries = rows.iter().map(|row| {
@@ -3042,6 +3057,7 @@ impl Smep {
     fn render_effects(
         &mut self,
         palette: &theme::Palette,
+        marked: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -3120,18 +3136,14 @@ impl Smep {
             }
         }
 
-        // The § beside the heading under the pointer.
-        if let Some(ix) = self.anchor.filter(|_| effects.heading_anchors) {
+        // The § beside the heading under the pointer (never set while the
+        // effect is off: `on_page_mouse_move`, `set_effect`).
+        if let Some(ix) = self.anchor {
             out.extend(self.render_anchor(ix, palette, cx));
         }
 
         // The outline's marker, over the row of the section being read.
         if effects.outline_follow && self.outline_shown() {
-            let headings = &self.tab().headings;
-            let rows = self.outline_rows();
-            let marked = self
-                .current_heading(cx)
-                .and_then(|ix| outline::shown_for(headings, &rows, ix));
             let laid_out = self.marked_row.get().filter(|(ix, _)| Some(*ix) == marked);
             match (marked, laid_out, self.body_view.get()) {
                 (Some(ix), Some((_, row)), Some(body)) => {
@@ -3543,7 +3555,8 @@ impl Render for Smep {
             .then(|| self.reading_progress(cx))
             .flatten()
             .map(|fraction| motion::progress_bar(fraction, &self.chrome_palette(&palette, cx)));
-        let effects = self.render_effects(&palette, window, cx);
+        let (rows, marked) = self.outline_marks(cx);
+        let effects = self.render_effects(&palette, marked, window, cx);
         let body_view = self.body_view.clone();
         let plus = self.render_plus(window, cx);
         let vim_cursor = self.render_vim_cursor(window, cx);
@@ -3553,7 +3566,7 @@ impl Render for Smep {
         let title_bar = self.render_title_bar(cx);
         let tab_bar = self.render_tab_bar(cx);
         let outline = if self.outline_shown() {
-            self.render_outline(cx)
+            self.render_outline(rows, marked, cx)
         } else {
             self.render_outline_strip(cx)
         };
@@ -6673,6 +6686,38 @@ mod tests {
         assert!(shown("line-band", cx));
         set_effect(&smep, Effect::LineGlide, false, cx);
         assert!(!shown("line-band", cx));
+        // One back on after the cursor moved while the other stayed on: on
+        // the new line at once, not sliding in from the old one.
+        for (effect, selector, old) in [
+            (Effect::CaretGlow, "caret-glow", glow),
+            (Effect::LineGlide, "line-band", band),
+        ] {
+            set_effect(&smep, Effect::CaretGlow, true, cx);
+            set_effect(&smep, Effect::LineGlide, true, cx);
+            cx.simulate_keystrokes("ctrl-home");
+            cx.executor().advance_clock(motion::LINE_GLIDE);
+            assert_eq!(
+                shown(selector, cx).then(|| cx.debug_bounds(selector).unwrap()),
+                Some(old)
+            );
+            set_effect(&smep, effect, false, cx);
+            frame(cx);
+            cx.simulate_keystrokes("down down");
+            frame(cx);
+            set_effect(&smep, effect, true, cx);
+            assert!(shown(selector, cx), "{selector}");
+            let now = cx.debug_bounds(selector).unwrap();
+            assert!(now.top() > old.top(), "{selector} on the new line");
+            cx.executor().advance_clock(motion::LINE_GLIDE);
+            frame(cx);
+            assert_eq!(
+                cx.debug_bounds(selector).unwrap(),
+                now,
+                "{selector} already there"
+            );
+        }
+        set_effect(&smep, Effect::LineGlide, false, cx);
+        set_effect(&smep, Effect::CaretGlow, false, cx);
         // Reading: no cursor, nothing drawn for it.
         set_effect(&smep, Effect::CaretGlow, true, cx);
         cx.update(|window, cx| smep.update(cx, |this, cx| this.set_editing(false, window, cx)));
@@ -6687,6 +6732,12 @@ mod tests {
         assert!(shown("ink-drop", cx));
         let drops = cx.read(|cx| smep.read(cx).ink.len());
         assert!((1..=motion::INK_DROPS).contains(&drops), "{drops}");
+        // Another tab: the ink stays with the page it was dropped on.
+        cx.simulate_keystrokes(&primary("t"));
+        assert!(!shown("ink-drop", cx), "gone with its tab");
+        cx.simulate_keystrokes(&primary("w"));
+        cx.simulate_input("ab");
+        assert!(shown("ink-drop", cx));
         cx.executor().advance_clock(motion::INK);
         assert!(!shown("ink-drop", cx), "dried");
         // Many keys: never more than the cap at once.
@@ -6704,7 +6755,7 @@ mod tests {
         assert!(!shown("ink-drop", cx));
         assert_eq!(
             value(&editor(&smep, cx), cx).len(),
-            2 + motion::INK_DROPS * 2 + 2
+            "ab".len() * 2 + motion::INK_DROPS * 2 + "cd".len()
         );
     }
 
@@ -6749,6 +6800,14 @@ mod tests {
         set_effect(&smep, Effect::OutlineFollow, false, cx);
         assert!(!shown("outline-marker", cx));
         assert!(!shown("progress-bar", cx));
+        // Back on after a jump elsewhere: the marker is on the section at
+        // once, not sliding in from where it was.
+        cx.update(|window, cx| smep.update(cx, |this, cx| this.jump_to_heading(0, window, cx)));
+        frame(cx);
+        set_effect(&smep, Effect::OutlineFollow, true, cx);
+        frame(cx);
+        frame(cx);
+        assert_eq!(cx.debug_bounds("outline-marker").unwrap(), marker);
     }
 
     #[gpui_kit::test]
@@ -6853,6 +6912,54 @@ mod tests {
             height <= 2. && top < 80.,
             "a thin line in the tab bar: {top} {height}"
         );
+    }
+
+    #[gpui_kit::test]
+    fn the_effects_take_degenerate_documents(cx: &mut TestAppContext) {
+        let many: String = (0..600).map(|i| format!("## H{i}\n\ntext\n\n")).collect();
+        let html = Document {
+            path: None,
+            text: "<h1>Title</h1><p>text</p>".to_string(),
+            format: PreviewFormat::Html,
+            origin: None,
+        };
+        let documents = vec![
+            markdown(""),
+            markdown("plain text, no heading"),
+            markdown("# only"),
+            html,
+            markdown(&many),
+        ];
+        let count = documents.len();
+        let (smep, cx) = open_reading(cx, markdown(""), Settings::default());
+        cx.update(|window, cx| {
+            smep.update(cx, |this, cx| this.add_documents(documents, window, cx))
+        });
+        for ix in 1..=count {
+            cx.update(|window, cx| smep.update(cx, |this, cx| this.activate(ix, window, cx)));
+            frame(cx);
+            let headings = cx.read(|cx| smep.read(cx).tab().headings.len());
+            if headings > 0 {
+                let last = headings - 1;
+                cx.update(|window, cx| {
+                    smep.update(cx, |this, cx| this.jump_to_heading(last, window, cx))
+                });
+            }
+            cx.simulate_mouse_move(point(px(600.), px(200.)), None, Default::default());
+            cx.executor().advance_clock(motion::FLASH);
+            frame(cx);
+            let fits = headings < 2;
+            if fits {
+                assert!(
+                    cx.debug_bounds("progress-bar").is_none(),
+                    "#{ix}: it all fits"
+                );
+            }
+            cx.update(|window, cx| smep.update(cx, |this, cx| this.set_editing(true, window, cx)));
+            cx.simulate_input("x");
+            frame(cx);
+            cx.update(|window, cx| smep.update(cx, |this, cx| this.set_editing(false, window, cx)));
+        }
     }
 
     #[gpui_kit::test]
