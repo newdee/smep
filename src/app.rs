@@ -6694,7 +6694,8 @@ mod tests {
         ] {
             set_effect(&smep, Effect::CaretGlow, true, cx);
             set_effect(&smep, Effect::LineGlide, true, cx);
-            cx.simulate_keystrokes("ctrl-home");
+            // Back to the first line (keys every platform reads alike).
+            cx.simulate_keystrokes("up up");
             cx.executor().advance_clock(motion::LINE_GLIDE);
             assert_eq!(
                 shown(selector, cx).then(|| cx.debug_bounds(selector).unwrap()),
