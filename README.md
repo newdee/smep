@@ -14,13 +14,16 @@ place, block by block.
 
 ## Status
 
-`0.1.21` is the twenty-second release: six themes that dress the whole
-window (Aurora, Neon Dusk, Phosphor, Mist Glass, Ink, Blueprint) and
-effects you turn on or off under View, Effects (themes that fade into each
-other, a glowing cursor on a lit line, ink drops while typing, a flash
-after a jump, an outline marker that follows your reading with a progress
-bar, pages that rise into place, a § beside headings, gradient accents,
-a translucent window), on gpui-kit 1.0. 0.1.20 let Vim mode substitute
+`0.1.22` is the twenty-third release: the window redesigned, with a
+roomier title bar (the menus, the document's folder and name with a dot
+while unsaved, the outline button, Read / Write, a theme swatch, and on
+Windows its own controls), tabs as cards that scroll when there are many,
+and menus of smep's own: icons and keys, switches that stay open, View's
+mode, layout and text width side by side, the themes as tiles, the arrow
+keys through them and from menu to menu. 0.1.21 brought six themes that
+dress the whole window (Aurora, Neon Dusk, Phosphor, Mist Glass, Ink,
+Blueprint) and effects you turn on or off under View, Effects, on gpui-kit
+1.0. 0.1.20 let Vim mode substitute
 with `:s` over ranges (`:%s`, `:'<,'>s`), change options with `:set`, and
 search with Vim's patterns. 0.1.19 let it shift lines with `>` and `<` and
 highlight the last search's matches until `:noh`. 0.1.18 gave it
