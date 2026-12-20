@@ -19,17 +19,14 @@ use gpui_kit::base::input::{
 };
 use gpui_kit::base::text::TextView;
 use gpui_kit::base::{ElementExt as _, POPUP_PRIORITY};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{
     Copy, Cut, Editor, EditorState, Input, InputEvent, InputState, MovePageDown, MovePageUp, Paste,
     Position, Redo, Replace, RopeExt as _, Search, SelectAll, TextareaState, Undo,
 };
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _, Theme, ThemeColor, TitleBar, h_flex,
-    h_resizable, resizable_panel, v_flex, window_border,
+    ActiveTheme as _, Theme, ThemeColor, TitleBar, h_flex, h_resizable, resizable_panel, v_flex,
+    window_border,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -45,6 +42,7 @@ use crate::keymap::{
     Quit, Save, SaveAs, TextFull, TextMedium, TextNarrow, TextWide, ToggleEditing,
     ToggleFullscreen, ToggleMenuBar, ToggleOutline, ToggleVim, ViewRendered, ViewSource, ViewSplit,
 };
+use crate::menu::{self, Block, Entry, Menu, Step};
 use crate::motion::{self, Effect, Glide, InkDrop, ThemeFade};
 use crate::outline::{self, SectionKey};
 use crate::rendered::{self, RenderedEvent, RenderedView};
@@ -73,12 +71,65 @@ impl PreviewFormat {
     }
 }
 
-/// Whichever popup menu is open (insert, editor context, preview theme).
-struct InsertMenu {
-    menu: Entity<PopupMenu>,
-    position: Point<Pixels>,
-    _dismiss: Subscription,
+/// Which menu is open: one of the title bar's, the theme picker under its
+/// swatch, or one opened where the pointer or the cursor is (insert,
+/// the editor's right-click menu, the page's).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuKind {
+    File,
+    Edit,
+    View,
+    Themes,
+    Popup,
 }
+
+impl MenuKind {
+    /// The title bar's menus, left to right.
+    const BAR: [Self; 3] = [Self::File, Self::Edit, Self::View];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::File => "File",
+            Self::Edit => "Edit",
+            Self::View => "View",
+            Self::Themes => "Themes",
+            Self::Popup => "Menu",
+        }
+    }
+}
+
+/// The menu open, and where: its corner `corner` at `position`.
+struct OpenMenu {
+    kind: MenuKind,
+    menu: Entity<Menu>,
+    position: Point<Pixels>,
+    corner: Anchor,
+    _events: [Subscription; 2],
+}
+
+/// Where the title bar's buttons were laid out, for the menus they open.
+#[derive(Default)]
+struct BarLayout {
+    /// The File, Edit and View buttons.
+    buttons: Cell<[Bounds<Pixels>; 3]>,
+    /// The theme swatch.
+    swatch: Cell<Bounds<Pixels>>,
+}
+
+/// The title bar's height.
+const TITLE_BAR: Pixels = px(46.);
+/// A window control's width (Windows draws its own the same).
+const WINDOW_CONTROL: Pixels = px(46.);
+/// The narrowest a tab gets before the tabs scroll.
+const TAB_MIN: Pixels = px(96.);
+/// How much faster than the name the folder in the title bar shortens.
+const FOLDER_SHRINK: f32 = 20.;
+/// The smallest the window gets: the title bar's buttons (634 px of them
+/// with Windows' controls) and some of the document's name still fit.
+pub const MIN_WINDOW: Size<Pixels> = Size {
+    width: px(680.),
+    height: px(420.),
+};
 
 /// Vim's command line while it is open: what it is for, the text typed,
 /// and the editor the command goes back to.
@@ -414,7 +465,10 @@ pub struct Smep {
     /// Index of the tab on screen.
     active: usize,
     next_tab: TabId,
-    insert_menu: Option<InsertMenu>,
+    menu: Option<OpenMenu>,
+    bar: Rc<BarLayout>,
+    /// The tabs' row, scrolled to the tab shown.
+    tab_scroll: ScrollHandle,
     settings: Settings,
     /// Editing, or reading: the document rendered and untouchable. Every
     /// launch starts reading; this is not remembered.
@@ -513,41 +567,271 @@ fn preview_state(
 /// An outline row's index and where it was laid out.
 type LaidOutRow = (usize, Bounds<Pixels>);
 
-/// The themes as menu entries, the current one checked; those that dress
-/// the whole window after a rule.
-fn theme_items(mut menu: PopupMenu, current: PreviewTheme, this: WeakEntity<Smep>) -> PopupMenu {
-    let mut ruled = false;
-    for theme in theme::ALL {
-        if theme.chrome().is_some() && !ruled {
-            menu = menu.separator();
-            ruled = true;
-        }
-        let this = this.clone();
-        menu = menu.item(
-            PopupMenuItem::new(theme.label())
-                .checked(theme == current)
-                .on_click(move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| this.set_preview_theme(theme, cx));
-                }),
-        );
+/// Run `f` on the window's view, from a menu entry.
+fn on_smep(
+    this: &WeakEntity<Smep>,
+    f: impl Fn(&mut Smep, &mut Window, &mut Context<Smep>) + 'static,
+) -> impl Fn(&mut Window, &mut App) + 'static {
+    let this = this.clone();
+    move |window, cx| {
+        let _ = this.update(cx, |smep, cx| f(smep, window, cx));
     }
-    menu
 }
 
-/// The effects as menu entries, checked while on; a click turns one over.
-fn effect_items(mut menu: PopupMenu, on: motion::Effects, this: WeakEntity<Smep>) -> PopupMenu {
-    for effect in Effect::ALL {
-        let this = this.clone();
-        let was = on.get(effect);
-        menu = menu.item(PopupMenuItem::new(effect.label()).checked(was).on_click(
-            move |_, _, cx| {
-                let _ = this.update(cx, |this, cx| this.set_effect(effect, !was, cx));
+/// A menu that `blocks` makes from the window's state, anew every frame.
+fn smep_menu(
+    this: WeakEntity<Smep>,
+    blocks: impl Fn(&Smep, &WeakEntity<Smep>) -> Vec<Block> + 'static,
+) -> menu::Build {
+    Rc::new(move |_, cx| {
+        this.upgrade()
+            .map(|smep| blocks(smep.read(cx), &this))
+            .unwrap_or_default()
+    })
+}
+
+/// The File menu.
+fn file_blocks() -> Vec<Block> {
+    let row = |icon, label, action: Box<dyn Action>| Block::Row(Entry::action(icon, label, action));
+    vec![
+        row("file-plus", "New Tab", Box::new(NewTab)),
+        row("folder-open", "Open…", Box::new(Open)),
+        row("import", "Import as Markdown…", Box::new(Import)),
+        Block::Separator,
+        row("save", "Save", Box::new(Save)),
+        row("save-all", "Save As…", Box::new(SaveAs)),
+        Block::Separator,
+        Block::Label("Export".into()),
+        row("file-text", "PDF…", Box::new(ExportPdf)),
+        row("code", "HTML…", Box::new(ExportHtml)),
+        Block::Separator,
+        row(
+            "star",
+            "Open Markdown Files with smep",
+            Box::new(MakeDefault),
+        ),
+        Block::Separator,
+        row("x", "Close Tab", Box::new(CloseTab)),
+        Block::Row(Entry::action("power", "Quit", Box::new(Quit)).danger()),
+    ]
+}
+
+/// The Edit menu.
+fn edit_blocks(smep: &Smep, this: &WeakEntity<Smep>) -> Vec<Block> {
+    let row = |icon, label, action: Box<dyn Action>| Block::Row(Entry::action(icon, label, action));
+    vec![
+        row("undo", "Undo", Box::new(Undo)),
+        row("redo", "Redo", Box::new(Redo)),
+        Block::Separator,
+        row("scissors", "Cut", Box::new(Cut)),
+        row("copy", "Copy", Box::new(Copy)),
+        row("clipboard-paste", "Paste", Box::new(Paste)),
+        row("square-dashed", "Select All", Box::new(SelectAll)),
+        Block::Separator,
+        row("search", "Find", Box::new(Search)),
+        row("replace", "Replace", Box::new(Replace)),
+        Block::Separator,
+        Block::Row(Entry::switch(
+            Some("keyboard"),
+            "Vim Mode",
+            smep.vim_enabled(),
+            on_smep(this, |smep, window, cx| {
+                smep.toggle_vim(&ToggleVim, window, cx)
+            }),
+        )),
+    ]
+}
+
+/// The View menu: the mode, the layout and the text's width as segments,
+/// the switches, the theme and the effects beside it.
+fn view_blocks(smep: &Smep, this: &WeakEntity<Smep>) -> Vec<Block> {
+    let editing = smep.editing;
+    let mode = smep.view_mode();
+    let width = smep.text_width();
+    let writing = |write: bool, icon, label| {
+        Entry::option(
+            Some(icon),
+            label,
+            editing == write,
+            on_smep(this, move |smep, window, cx| {
+                smep.set_editing(write, window, cx)
+            }),
+        )
+    };
+    let layout = |candidate: ViewMode, icon| {
+        Entry::option(
+            Some(icon),
+            candidate.label(),
+            candidate == mode,
+            on_smep(this, move |smep, window, cx| {
+                smep.set_view_mode(candidate, window, cx)
+            }),
+        )
+    };
+    let text_width = |candidate: TextWidth| {
+        Entry::option(
+            None,
+            candidate.label(),
+            candidate == width,
+            on_smep(this, move |smep, _, cx| smep.set_text_width(candidate, cx)),
+        )
+    };
+    vec![
+        Block::Caption("Mode".into(), Some(Box::new(ToggleEditing))),
+        Block::Segment(vec![
+            writing(false, "book-open", "Read"),
+            writing(true, "pen-line", "Write"),
+        ]),
+        Block::Caption("Layout while writing".into(), None),
+        Block::Segment(vec![
+            layout(ViewMode::Source, "code"),
+            layout(ViewMode::Split, "columns-2"),
+            layout(ViewMode::Rendered, "eye"),
+        ]),
+        Block::Caption("Text width".into(), None),
+        Block::Segment(TextWidth::ALL.into_iter().map(text_width).collect()),
+        Block::Separator,
+        Block::Row(Entry::switch(
+            Some("panel-left"),
+            "Outline",
+            smep.outline_shown(),
+            on_smep(this, |smep, window, cx| {
+                smep.toggle_outline(&ToggleOutline, window, cx)
+            }),
+        )),
+        Block::Row(Entry::submenu(
+            "palette",
+            "Theme",
+            Some(smep.preview_theme().label().into()),
+            smep_menu(this.clone(), theme_blocks),
+        )),
+        Block::Row(effects_row(smep, this)),
+        Block::Separator,
+        Block::Row(Entry::action("arrow-right", "Next Tab", Box::new(NextTab))),
+        Block::Row(Entry::action(
+            "arrow-left",
+            "Previous Tab",
+            Box::new(PreviousTab),
+        )),
+        Block::Separator,
+        Block::Row(Entry::switch(
+            Some("panel-top"),
+            "Menu Bar",
+            smep.menu_bar_shown(),
+            on_smep(this, |smep, window, cx| {
+                smep.toggle_menu_bar(&ToggleMenuBar, window, cx)
+            }),
+        )),
+        Block::Row(Entry::action(
+            "fullscreen",
+            "Full Screen",
+            Box::new(ToggleFullscreen),
+        )),
+    ]
+}
+
+/// The themes as tiles, the current one marked: those that dress only the
+/// page, then those that dress the whole window.
+fn theme_blocks(smep: &Smep, this: &WeakEntity<Smep>) -> Vec<Block> {
+    let current = smep.preview_theme();
+    let tile = |theme: PreviewTheme| {
+        let swatch = theme.swatch(smep.system_dark);
+        let accent = match swatch.accent2 {
+            Some(end) => linear_gradient(
+                90.,
+                linear_color_stop(swatch.accent, 0.),
+                linear_color_stop(end, 1.),
+            ),
+            None => swatch.accent.into(),
+        };
+        Entry::tile(
+            menu::Tile {
+                name: theme.label().into(),
+                on: theme == current,
+                bar: swatch.bar,
+                paper: swatch.paper,
+                ink: swatch.ink,
+                accent,
+                font: swatch.font.map(SharedString::from),
             },
-        ));
-    }
-    menu
+            on_smep(this, move |smep, _, cx| smep.set_preview_theme(theme, cx)),
+        )
+    };
+    let (page, whole): (Vec<_>, Vec<_>) = theme::ALL
+        .into_iter()
+        .partition(|theme| theme.chrome().is_none());
+    vec![
+        Block::Label("Page themes · the window follows the system".into()),
+        Block::Grid(4, page.into_iter().map(tile).collect()),
+        Block::Label("Whole-window themes".into()),
+        Block::Grid(4, whole.into_iter().map(tile).collect()),
+    ]
 }
 
+/// The Effects row, with how many are on, opening the switches.
+fn effects_row(smep: &Smep, this: &WeakEntity<Smep>) -> Entry {
+    let on = smep.effects();
+    let count = Effect::ALL
+        .into_iter()
+        .filter(|effect| on.get(*effect))
+        .count();
+    Entry::submenu(
+        "sparkles",
+        "Effects",
+        Some(format!("{count} on").into()),
+        smep_menu(this.clone(), effect_blocks),
+    )
+}
+
+/// The effects, each a switch.
+fn effect_blocks(smep: &Smep, this: &WeakEntity<Smep>) -> Vec<Block> {
+    let on = smep.effects();
+    let mut blocks: Vec<Block> = Effect::ALL
+        .into_iter()
+        .map(|effect| {
+            Block::Row(Entry::switch(
+                None,
+                effect.label(),
+                on.get(effect),
+                on_smep(this, move |smep, _, cx| {
+                    let was = smep.effects().get(effect);
+                    smep.set_effect(effect, !was, cx);
+                }),
+            ))
+        })
+        .collect();
+    blocks.push(Block::Separator);
+    blocks.push(Block::Label(
+        "With \u{201c}reduce motion\u{201d} on in the system, nothing moves.".into(),
+    ));
+    blocks
+}
+
+/// The theme picker: the tiles, then the effects.
+fn picker_blocks(smep: &Smep, this: &WeakEntity<Smep>) -> Vec<Block> {
+    let mut blocks = theme_blocks(smep, this);
+    blocks.push(Block::Separator);
+    blocks.push(Block::Row(effects_row(smep, this)));
+    blocks
+}
+
+/// The block entries, one per snippet, inserting at `editor`'s cursor.
+fn insert_blocks(editor: &ActiveEditor) -> Vec<Block> {
+    insert::MENU
+        .iter()
+        .map(|entry| match entry {
+            Some(kind) => {
+                let (kind, editor) = (*kind, editor.clone());
+                Block::Row(Entry::command(
+                    Some(kind.icon()),
+                    kind.label(),
+                    move |window, cx| editor.insert(kind, window, cx),
+                ))
+            }
+            None => Block::Separator,
+        })
+        .collect()
+}
 fn is_dark(appearance: WindowAppearance) -> bool {
     matches!(
         appearance,
@@ -622,7 +906,9 @@ impl Smep {
             tabs: Vec::new(),
             active: 0,
             next_tab: 0,
-            insert_menu: None,
+            menu: None,
+            bar: Rc::default(),
+            tab_scroll: ScrollHandle::new(),
             focus_handle: cx.focus_handle(),
             reading_focus: cx.focus_handle(),
             settings,
@@ -951,7 +1237,12 @@ impl Smep {
     /// the reading pane has the focus; while editing the view mode takes
     /// over (`set_view_mode`).
     fn show_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.insert_menu = None;
+        // A menu opened over the page or the editor goes with them; the
+        // title bar's stay (View's Read keeps View open, as Write does).
+        if self.open_kind() == Some(MenuKind::Popup) {
+            self.menu = None;
+        }
+        self.tab_scroll.scroll_to_item(self.active);
         // The page shown rises into place; the marks on the last one (its
         // §, its ink) go with it.
         self.pages_shown += 1;
@@ -1341,7 +1632,7 @@ impl Smep {
                 _ => false,
             };
         }
-        if !self.vim_active() || self.insert_menu.is_some() {
+        if !self.vim_active() || self.menu.is_some() {
             return false;
         }
         // A message stays on screen until the next key, whoever takes it.
@@ -1547,238 +1838,443 @@ impl Smep {
         .detach();
     }
 
-    /// The File / Edit / View menus for the title bar. Every menu returns
-    /// focus to the editor being typed in, so the editing actions land there.
-    fn render_menu_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let editor_focus = self.menu_focus(cx);
-        let mode = self.view_mode();
-        let editing = self.editing;
-        let menu_bar = self.menu_bar_shown();
-        let outline = self.outline_shown();
-        let text_width = self.text_width();
-        let current_theme = self.preview_theme();
-        let effects = self.effects();
-        let vim_mode = self.vim_enabled();
-        let this = cx.weak_entity();
+    /// The title bar: the seal and the File, Edit and View buttons (when
+    /// the menu bar is shown) on the left, the document in the middle, the
+    /// outline, Read / Write and the theme swatch on the right, then the
+    /// window controls (drawn here on Windows, by `TitleBar` on Linux, by
+    /// the system on macOS).
+    fn render_title_bar(
+        &self,
+        palette: &theme::Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors;
+        let (fg, muted, accent) = (colors.foreground, colors.muted_foreground, colors.link);
+        let fill = cx.theme().tokens.primary.background;
+        let (hover, pressed) = (fg.opacity(0.07), fg.opacity(0.11));
+        let open = self.open_kind();
+        let bar = self.bar.clone();
+        let tab = self.tab();
 
-        let button = |id: &'static str, label: &'static str| {
-            Button::new(id)
-                .label(label)
-                .ghost()
-                .xsmall()
-                .tab_stop(false)
-        };
-
-        h_flex()
-            .id("menu-bar")
-            .h_full()
+        let seal = div()
+            .size(px(22.))
+            .flex_shrink_0()
+            .rounded(px(6.))
+            .bg(fill)
+            .flex()
             .items_center()
-            .gap_0p5()
-            .child(button("menu-file", "File").dropdown_menu({
-                let focus = editor_focus.clone();
-                move |menu, _, _| {
-                    menu.menu("New Tab", Box::new(NewTab))
-                        .menu("Open…", Box::new(Open))
-                        .menu("Import as Markdown…", Box::new(Import))
-                        .menu("Save", Box::new(Save))
-                        .menu("Save As…", Box::new(SaveAs))
-                        .separator()
-                        .menu("Export as PDF…", Box::new(ExportPdf))
-                        .menu("Export as HTML…", Box::new(ExportHtml))
-                        .separator()
-                        .menu("Open Markdown Files with smep", Box::new(MakeDefault))
-                        .separator()
-                        .menu("Close Tab", Box::new(CloseTab))
-                        .menu("Quit", Box::new(Quit))
-                        .action_context(focus.clone())
-                }
-            }))
-            .child(button("menu-edit", "Edit").dropdown_menu({
-                let focus = editor_focus.clone();
-                move |menu, _, _| {
-                    menu.menu("Undo", Box::new(Undo))
-                        .menu("Redo", Box::new(Redo))
-                        .separator()
-                        .menu("Cut", Box::new(Cut))
-                        .menu("Copy", Box::new(Copy))
-                        .menu("Paste", Box::new(Paste))
-                        .menu("Select All", Box::new(SelectAll))
-                        .separator()
-                        .menu("Find", Box::new(Search))
-                        .menu("Replace", Box::new(Replace))
-                        .separator()
-                        .item(
-                            PopupMenuItem::new("Vim Mode")
-                                .checked(vim_mode)
-                                .action(Box::new(ToggleVim)),
-                        )
-                        .action_context(focus.clone())
-                }
-            }))
-            .child(button("menu-view", "View").dropdown_menu({
-                let focus = editor_focus;
-                move |mut menu, window, cx| {
-                    menu = menu
-                        .item(
-                            PopupMenuItem::new("Editing")
-                                .checked(editing)
-                                .action(Box::new(ToggleEditing)),
-                        )
-                        .separator();
-                    for candidate in [ViewMode::Source, ViewMode::Split, ViewMode::Rendered] {
-                        let action: Box<dyn Action> = match candidate {
-                            ViewMode::Source => Box::new(ViewSource),
-                            ViewMode::Split => Box::new(ViewSplit),
-                            ViewMode::Rendered => Box::new(ViewRendered),
-                        };
-                        menu = menu.item(
-                            PopupMenuItem::new(candidate.label())
-                                .checked(candidate == mode)
-                                .action(action),
-                        );
-                    }
-                    let themes = PopupMenu::build(window, cx, |submenu, _, _| {
-                        theme_items(submenu, current_theme, this.clone())
-                    });
-                    let effect_menu = PopupMenu::build(window, cx, |submenu, _, _| {
-                        effect_items(submenu, effects, this.clone())
-                    });
-                    let widths = PopupMenu::build(window, cx, |mut submenu, _, _| {
-                        for candidate in TextWidth::ALL {
-                            let action: Box<dyn Action> = match candidate {
-                                TextWidth::Narrow => Box::new(TextNarrow),
-                                TextWidth::Medium => Box::new(TextMedium),
-                                TextWidth::Wide => Box::new(TextWide),
-                                TextWidth::Full => Box::new(TextFull),
-                            };
-                            submenu = submenu.item(
-                                PopupMenuItem::new(candidate.label())
-                                    .checked(candidate == text_width)
-                                    .action(action),
-                            );
-                        }
-                        submenu.action_context(focus.clone())
-                    });
-                    menu.separator()
-                        .item(
-                            PopupMenuItem::new("Outline")
-                                .checked(outline)
-                                .action(Box::new(ToggleOutline)),
-                        )
-                        .item(PopupMenuItem::submenu("Theme", themes))
-                        .item(PopupMenuItem::submenu("Effects", effect_menu))
-                        .item(PopupMenuItem::submenu("Text Width", widths))
-                        .separator()
-                        .menu("Next Tab", Box::new(NextTab))
-                        .menu("Previous Tab", Box::new(PreviousTab))
-                        .separator()
-                        .item(
-                            PopupMenuItem::new("Menu Bar")
-                                .checked(menu_bar)
-                                .action(Box::new(ToggleMenuBar)),
-                        )
-                        .menu("Full Screen", Box::new(ToggleFullscreen))
-                        .action_context(focus.clone())
-                }
-            }))
-            .into_any_element()
-    }
+            .justify_center()
+            .text_color(gpui_kit::white())
+            .font_family(theme::BOOK_FONT)
+            .text_size(px(14.))
+            .font_weight(FontWeight::BOLD)
+            .child("M");
 
-    /// The title bar: menus on the left (when shown), the document in the
-    /// middle, the outline and Write / Read switches and the window
-    /// controls on the right (the last added by `TitleBar`).
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let title = self.tab().label();
-        let muted = cx.theme().muted_foreground;
-        let menu_bar = self.menu_bar_shown().then(|| self.render_menu_bar(cx));
-        let outline_button = Button::new("outline-toggle")
-            .label("Outline")
-            .ghost()
-            .xsmall()
-            .tab_stop(false)
-            .selected(self.outline_shown())
+        let menus = self.menu_bar_shown().then(|| {
+            let buttons: Vec<_> = MenuKind::BAR
+                .into_iter()
+                .enumerate()
+                .map(|(ix, kind)| {
+                    let bar = bar.clone();
+                    div()
+                        .id(kind.label())
+                        .debug_selector(move || format!("menu-{}", kind.label().to_lowercase()))
+                        .h(px(30.))
+                        .px(px(11.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(7.))
+                        .text_size(px(13.5))
+                        .hover(move |style| style.bg(hover))
+                        .when(open == Some(kind), |this| this.bg(pressed))
+                        .on_prepaint(move |bounds, _, _| {
+                            let mut buttons = bar.buttons.get();
+                            buttons[ix] = bounds;
+                            bar.buttons.set(buttons);
+                        })
+                        // A press opens the menu (the title bar would start
+                        // a window move with it otherwise).
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.toggle_bar_menu(kind, window, cx);
+                            }),
+                        )
+                        .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+                            if *hovered {
+                                this.hover_bar_menu(kind, window, cx);
+                            }
+                        }))
+                        .child(kind.label())
+                })
+                .collect();
+            h_flex().gap(px(2.)).children(buttons)
+        });
+
+        let folder = tab.document_dir().and_then(|dir| {
+            dir.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        });
+        let title = h_flex()
+            .id("title")
+            .debug_selector(|| "title".into())
+            .min_w_0()
+            .gap(px(6.))
+            .text_size(px(13.))
+            .children(folder.map(|folder| {
+                div()
+                    .debug_selector(|| "title-folder".into())
+                    .min_w_0()
+                    // Short of room, the folder gives way well before the
+                    // name (flex shrinking is weighted by this).
+                    .flex_shrink(FOLDER_SHRINK)
+                    .truncate()
+                    .text_color(muted.opacity(0.75))
+                    .child(format!("{folder} /"))
+            }))
+            .child(
+                div()
+                    .debug_selector(|| "title-name".into())
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(Document::display_name(tab.named_path().as_deref())),
+            )
+            .when(tab.is_dirty(), |this| {
+                this.child(
+                    div()
+                        .debug_selector(|| "dirty-dot".into())
+                        .size(px(7.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(accent),
+                )
+            });
+
+        let outline_on = self.outline_shown();
+        let outline_button = div()
+            .id("outline-toggle")
+            .debug_selector(|| "outline-toggle".into())
+            .w(px(32.))
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .when(outline_on, |this| this.bg(accent.opacity(0.12)))
+            .when(!outline_on, |this| this.hover(move |style| style.bg(hover)))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_outline(&ToggleOutline, window, cx);
-            }));
-        // The one switch between reading and editing that needs no key.
-        let mode_button = Button::new("edit-toggle")
-            .label(if self.editing { "Read" } else { "Write" })
-            .ghost()
-            .xsmall()
-            .tab_stop(false)
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.set_editing(!this.editing, window, cx);
-            }));
+            }))
+            .child(
+                menu::icon("panel-left")
+                    .size(px(16.))
+                    .text_color(if outline_on { accent } else { muted }),
+            );
+
+        // Read / Write: the one switch between them that needs no key.
+        let mode = h_flex()
+            .p(px(3.))
+            .gap(px(2.))
+            .rounded(px(8.))
+            .bg(hover)
+            .children(
+                [(false, "book-open", "Read"), (true, "pen-line", "Write")].map(
+                    |(write, icon, label)| {
+                        let on = self.editing == write;
+                        div()
+                            .id(if write { "mode-write" } else { "mode-read" })
+                            .debug_selector(move || {
+                                if write { "mode-write" } else { "mode-read" }.into()
+                            })
+                            .h(px(24.))
+                            .px(px(9.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .rounded(px(6.))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if on { fg } else { muted })
+                            .when(on, |this| {
+                                this.bg(colors.background).shadow(vec![
+                                    BoxShadow::new(px(0.), px(1.), gpui_kit::black().opacity(0.14))
+                                        .blur_radius(px(2.)),
+                                ])
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_editing(write, window, cx);
+                            }))
+                            .child(menu::icon(icon).size(px(14.)).text_color(if on {
+                                fg
+                            } else {
+                                muted
+                            }))
+                            .child(label)
+                    },
+                ),
+            );
+
+        let swatch_area = bar.clone();
+        let swatch = div()
+            .id("theme-swatch")
+            .debug_selector(|| "theme-swatch".into())
+            .size(px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .hover(move |style| style.bg(hover))
+            .when(open == Some(MenuKind::Themes), |this| this.bg(pressed))
+            .on_prepaint(move |bounds, _, _| swatch_area.swatch.set(bounds))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_theme_picker(window, cx);
+                }),
+            )
+            .child(
+                h_flex()
+                    .size(px(18.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(fg.opacity(0.28))
+                    .child(div().w_1_2().h_full().bg(fill))
+                    .child(div().w_1_2().h_full().bg(palette.background)),
+            );
+
+        let right = h_flex()
+            .h_full()
+            .gap(px(6.))
+            // The title bar starts a window move on mouse down plus any
+            // movement, and the move swallows the mouse up a click needs;
+            // the press stays here.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(outline_button)
+            .child(mode)
+            .child(swatch)
+            .when(!cfg!(target_os = "windows"), |this| this.pr(px(12.)));
+        // Not inside `right`: Windows takes a press on a control as the
+        // system's only if no element stops it.
+        let controls = cfg!(target_os = "windows").then(|| {
+            h_flex()
+                .h_full()
+                .child(div().w(px(1.)).h(px(20.)).mx(px(10.)).bg(colors.border))
+                .child(self.render_window_controls(window, cx))
+        });
+
         TitleBar::new()
+            .h(TITLE_BAR)
+            .bg(colors.title_bar)
+            .when(self.tabs.len() >= 2, |this| this.border_b_0())
+            // Windows' controls are drawn below at their full height;
+            // Linux keeps the kit's, which follow the desktop's layout.
+            .window_controls(!cfg!(target_os = "windows"))
             .child(
                 h_flex()
                     .id("chrome")
-                    .flex_1()
-                    .h_full()
+                    .debug_selector(|| "title-bar".into())
+                    // Laid over the kit's bar, which never shrinks below its
+                    // content (`flex_shrink_0` in gpui-component's
+                    // `title_bar.rs`): so wide it would push the buttons out
+                    // of the window. Out of the flow, it adds no width, and
+                    // the title gives way instead.
+                    .absolute()
+                    .inset_0()
                     .items_center()
-                    .children(menu_bar)
+                    .gap(px(8.))
+                    .child(seal)
+                    .children(menus)
                     .child(div().flex_1())
-                    .child(div().text_sm().text_color(muted).child(title))
+                    .child(title)
                     .child(div().flex_1())
-                    .child(
-                        h_flex()
-                            .pr_2()
-                            .gap_1()
-                            // The title bar starts a window move on mouse
-                            // down plus any movement, and the move swallows
-                            // the mouse up a click needs; the press stays here.
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(outline_button)
-                            .child(mode_button),
-                    ),
+                    .child(right)
+                    .children(controls),
             )
             .into_any_element()
     }
 
-    /// The tabs, once there is more than one: a click shows one, its ×
-    /// closes it.
+    /// Minimise, maximise (restore) and close, the title bar's full height.
+    /// Windows handles the presses through the areas they are marked as.
+    fn render_window_controls(&self, window: &Window, cx: &App) -> AnyElement {
+        let hover = cx.theme().foreground.opacity(0.07);
+        let maximise = if window.is_maximized() {
+            "window-restore"
+        } else {
+            "window-maximize"
+        };
+        h_flex()
+            .h_full()
+            .children(
+                [
+                    ("window-minimize", "window-minimize", WindowControlArea::Min),
+                    ("window-maximize", maximise, WindowControlArea::Max),
+                    ("window-close", "window-close", WindowControlArea::Close),
+                ]
+                .map(|(id, icon, area)| {
+                    let close = id == "window-close";
+                    div()
+                        .id(id)
+                        .debug_selector(move || id.to_string())
+                        .w(WINDOW_CONTROL)
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        // The bar under it is a drag area, and the first
+                        // area under the pointer wins: this one hides it.
+                        .occlude()
+                        .window_control_area(area)
+                        .map(|this| {
+                            if close {
+                                this.hover(|style| {
+                                    style.bg(rgb(0xc42b1c)).text_color(gpui_kit::white())
+                                })
+                            } else {
+                                this.hover(move |style| style.bg(hover))
+                            }
+                        })
+                        .child(menu::icon(icon).size(px(16.)))
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// The tabs, once there is more than one: cards on the title bar's
+    /// colour, the one on screen in the window's with its accent along the
+    /// top; a click shows one, its × closes it, + adds one.
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.tabs.len() < 2 {
             return None;
         }
-        let this = cx.weak_entity();
-        let muted = cx.theme().muted_foreground;
-        let tabs = self.tabs.iter().enumerate().map(|(ix, tab)| {
-            let this = this.clone();
-            let close = div()
-                .id(("close-tab", tab.id as usize))
-                .ml_1()
-                .px_1()
-                .rounded_sm()
-                .text_color(muted)
-                .hover(|style| style.bg(gpui_kit::black().opacity(0.08)))
-                .child("×")
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| this.close_tab(ix, window, cx));
-                });
-            Tab::new().label(tab.label()).suffix(close)
-        });
+        let colors = cx.theme().colors;
+        let (fg, muted, border) = (colors.foreground, colors.muted_foreground, colors.border);
+        let fill = cx.theme().tokens.primary.background;
+        let tabs: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(ix, tab)| {
+                let active = ix == self.active;
+                let group = SharedString::from(format!("tab-{}", tab.id));
+                let close = div()
+                    .id(("close-tab", tab.id as usize))
+                    .debug_selector(move || format!("close-tab-{ix}"))
+                    .size(px(18.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .when(!active, |this| {
+                        this.opacity(0.)
+                            .group_hover(group.clone(), |style| style.opacity(1.))
+                    })
+                    .hover(move |style| style.bg(fg.opacity(0.08)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_tab(ix, window, cx);
+                    }))
+                    .child(menu::icon("x").size(px(13.)).text_color(muted));
+                div()
+                    .id(("tab", tab.id as usize))
+                    .debug_selector(move || format!("tab-{ix}"))
+                    .group(group)
+                    .relative()
+                    .h(px(33.))
+                    .min_w(TAB_MIN)
+                    .max_w(px(220.))
+                    .pl(px(12.))
+                    .pr(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded_t(px(8.))
+                    .text_size(px(12.5))
+                    .text_color(if active { fg } else { muted })
+                    .map(|this| {
+                        if active {
+                            this.bg(colors.background)
+                                .border_1()
+                                .border_b_0()
+                                .border_color(border)
+                                .font_weight(FontWeight::MEDIUM)
+                        } else {
+                            this.hover(move |style| style.bg(fg.opacity(0.05)))
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
+                    .child(div().flex_1().min_w_0().truncate().child(tab.label()))
+                    .child(close)
+                    .when(active, |this| {
+                        this.child(
+                            div()
+                                .debug_selector(|| "active-tab-edge".into())
+                                .absolute()
+                                .top_0()
+                                .left(px(8.))
+                                .right(px(8.))
+                                .h(px(2.))
+                                .bg(fill),
+                        )
+                    })
+            })
+            .collect();
+        let plus = div()
+            .id("new-tab")
+            .debug_selector(|| "new-tab".into())
+            .size(px(28.))
+            .mb(px(2.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .hover(move |style| style.bg(fg.opacity(0.07)))
+            .on_click(cx.listener(|this, _, window, cx| this.new_tab(window, cx)))
+            .child(menu::icon("plus").size(px(15.)).text_color(muted));
+        // The tabs shrink to `TAB_MIN`, then scroll sideways (the one shown
+        // kept in view, see `show_active`); + stays at their end, outside.
+        // The hairline under the row is drawn first, so the tab shown, in
+        // the window's colour, covers it and opens onto the page.
         Some(
-            TabBar::new("tabs")
-                .underline()
-                // The first tab clear of the window's edge.
-                .prefix(div().w_2())
-                .small()
-                .menu(true)
-                .max_width(px(220.))
-                .selected_index(self.active)
-                .on_click({
-                    let this = this.clone();
-                    move |ix: &usize, window, cx| {
-                        let _ = this.update(cx, |this, cx| this.activate(*ix, window, cx));
-                    }
-                })
-                .children(tabs)
+            h_flex()
+                .relative()
+                .h(px(38.))
+                .flex_shrink_0()
+                .px(px(8.))
+                .items_end()
+                .gap(px(2.))
+                .bg(colors.title_bar)
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(1.))
+                        .bg(border),
+                )
+                .child(
+                    h_flex()
+                        .id("tabs")
+                        .debug_selector(|| "tab-strip".into())
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .items_end()
+                        .gap(px(2.))
+                        .overflow_x_scroll()
+                        .track_scroll(&self.tab_scroll)
+                        .children(tabs),
+                )
+                .child(plus)
                 .into_any_element(),
         )
     }
-
     /// Re-parse tab `id`'s preview once typing pauses. Each call restarts
     /// the wait.
     fn schedule_preview_refresh(&mut self, id: TabId, window: &mut Window, cx: &mut Context<Self>) {
@@ -2140,6 +2636,7 @@ impl Smep {
             theme.title_bar,
         );
         let headings = &self.tab().headings;
+        let follow = self.settings.effects.outline_follow;
         let marked_row = self.marked_row.clone();
         let this = cx.weak_entity();
         let entries = rows.iter().map(|row| {
@@ -2150,14 +2647,25 @@ impl Smep {
             let triangle = div()
                 .id(("fold-section", ix))
                 .debug_selector(|| format!("fold-section-{ix}"))
-                .w(px(12.))
+                .w(px(14.))
+                .h(px(14.))
                 .flex_shrink_0()
-                .text_xs()
-                .text_color(muted)
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
                 .when(row.foldable, |this| {
                     this.cursor_pointer()
-                        .hover(move |style| style.text_color(accent))
-                        .child(if row.folded { "▸" } else { "▾" })
+                        .hover(move |style| style.bg(hover))
+                        .child(
+                            menu::icon(if row.folded {
+                                "chevron-right"
+                            } else {
+                                "chevron-down"
+                            })
+                            .size(px(12.))
+                            .text_color(muted),
+                        )
                         // Folding is not going there: the click stops here.
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -2167,12 +2675,22 @@ impl Smep {
                 });
             h_flex()
                 .id(("heading", ix))
-                .w_full()
+                .mx(px(6.))
+                .h(px(30.))
+                .flex_shrink_0()
+                .gap(px(4.))
+                .rounded(px(7.))
                 .pl(px(4. + 12. * f32::from(heading.level.saturating_sub(1))))
-                .pr_3()
-                .py(px(3.))
-                .text_sm()
+                .pr(px(10.))
+                .text_size(px(13.))
                 .cursor_pointer()
+                // The marker (when it follows) lights the row; else a wash.
+                .when(marked == Some(ix), |this| {
+                    this.font_weight(FontWeight::MEDIUM)
+                })
+                .when(marked == Some(ix) && !follow, |this| {
+                    this.bg(accent.opacity(0.1))
+                })
                 .text_color(if marked == Some(ix) {
                     accent
                 } else if heading.level <= 2 {
@@ -2207,41 +2725,67 @@ impl Smep {
         });
         // The depth: how deep the outline lists, one level to all.
         let depth = self.outline_depth();
-        let depths = h_flex().gap_0p5().children(
-            [("1", 1), ("2", 2), ("3", 3), ("All", outline::ALL_LEVELS)].map(|(label, level)| {
-                div()
-                    .id(("outline-depth", usize::from(level)))
-                    .debug_selector(|| format!("outline-depth-{level}"))
-                    .px_1()
-                    .rounded_sm()
-                    .cursor_pointer()
-                    .when(depth == level, |this| this.text_color(accent).bg(hover))
-                    .hover(move |style| style.bg(hover))
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_outline_depth(level, cx);
-                    }))
-            }),
-        );
+        let on_page = theme.background;
+        let depths = h_flex()
+            .p(px(2.))
+            .gap(px(1.))
+            .rounded(px(7.))
+            .bg(hover)
+            .children(
+                [("1", 1), ("2", 2), ("3", 3), ("All", outline::ALL_LEVELS)].map(
+                    |(label, level)| {
+                        div()
+                            .id(("outline-depth", usize::from(level)))
+                            .debug_selector(|| format!("outline-depth-{level}"))
+                            .h(px(20.))
+                            .px(px(6.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.))
+                            .text_size(px(11.5))
+                            .cursor_pointer()
+                            .when(depth == level, |this| {
+                                this.text_color(foreground)
+                                    .bg(on_page)
+                                    .font_weight(FontWeight::MEDIUM)
+                            })
+                            .when(depth != level, |this| {
+                                this.hover(move |style| style.text_color(foreground))
+                            })
+                            .child(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_outline_depth(level, cx);
+                            }))
+                    },
+                ),
+            );
         // Its head: the name, the depth, and the fold that puts it away.
         let head = h_flex()
             .w_full()
-            .pl_4()
-            .pr_2()
-            .pb_2()
+            .h(px(42.))
+            .flex_shrink_0()
+            .pl(px(16.))
+            .pr(px(8.))
             .justify_between()
-            .text_xs()
             .text_color(muted)
-            .child("OUTLINE")
             .child(
-                h_flex().gap_2().child(depths).child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Outline"),
+            )
+            .child(
+                h_flex().gap(px(4.)).child(depths).child(
                     div()
                         .id("fold-outline")
-                        .px_1()
-                        .rounded_sm()
+                        .size(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
                         .cursor_pointer()
                         .hover(move |style| style.bg(hover))
-                        .child("‹")
+                        .child(menu::icon("chevron-left").size(px(14.)).text_color(muted))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_outline(&ToggleOutline, window, cx);
                         })),
@@ -2253,7 +2797,7 @@ impl Smep {
             .flex_shrink_0()
             .h_full()
             .overflow_y_scroll()
-            .py_3()
+            .pb_3()
             .bg(background)
             .border_r_1()
             .border_color(border)
@@ -2285,17 +2829,15 @@ impl Smep {
             .w(OUTLINE_STRIP)
             .flex_shrink_0()
             .h_full()
-            .pt_3()
+            .pt(px(14.))
             .flex()
             .justify_center()
             .bg(background)
             .border_r_1()
             .border_color(border)
-            .text_xs()
-            .text_color(muted)
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
-            .child("›")
+            .child(menu::icon("chevron-right").size(px(13.)).text_color(muted))
             .on_click(cx.listener(|this, _, window, cx| {
                 this.toggle_outline(&ToggleOutline, window, cx);
             }))
@@ -2822,61 +3364,162 @@ impl Smep {
             editor => editor.focus_handle(cx),
         }
     }
-    /// Open a popup menu at `position`, replacing any menu already open.
-    /// Actions in it dispatch from the editor, and focus returns there.
+    /// The focus a menu sends its actions from, asked when it needs it.
+    fn menu_target(cx: &Context<Self>) -> menu::Target {
+        let this = cx.weak_entity();
+        Rc::new(move |cx| this.upgrade().map(|smep| smep.read(cx).menu_focus(cx)))
+    }
+
+    /// Open a menu of `kind`, its `corner` at `position`, replacing any menu
+    /// open. Opened from the keyboard, its first entry is selected.
+    #[allow(clippy::too_many_arguments)]
     fn open_menu(
         &mut self,
+        kind: MenuKind,
         position: Point<Pixels>,
-        build: impl FnOnce(PopupMenu) -> PopupMenu,
+        corner: Anchor,
+        build: menu::Build,
+        keyboard: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let editor_focus = self.menu_focus(cx);
-        let menu = PopupMenu::build(window, cx, |menu, _, _| {
-            build(menu).action_context(editor_focus)
+        // A press on a bar button is outside the menu, which dismisses
+        // itself; the button, reached after, still finds it open and closes
+        // or replaces it. The dismissal arrives later and is dropped then,
+        // as it is not from the menu open.
+        let target = Self::menu_target(cx);
+        let menu = cx.new(|cx| {
+            let mut menu = Menu::new(build, target, cx);
+            if keyboard {
+                menu.select_first(cx);
+            }
+            menu
         });
-        let dismiss = cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
-            this.insert_menu = None;
-            cx.notify();
+        let dismissed = cx.subscribe_in(&menu, window, |this, menu, _: &DismissEvent, _, cx| {
+            if this.menu.as_ref().is_some_and(|open| open.menu == *menu) {
+                this.menu = None;
+                cx.notify();
+            }
         });
-        self.insert_menu = Some(InsertMenu {
+        let stepped = cx.subscribe_in(&menu, window, |this, _, step: &Step, window, cx| {
+            this.step_menu(step.0, window, cx);
+        });
+        self.menu = Some(OpenMenu {
+            kind,
             menu,
             position,
-            _dismiss: dismiss,
+            corner,
+            _events: [dismissed, stepped],
         });
         cx.notify();
     }
 
-    /// The block entries, one per snippet, inserting at the editor's cursor.
-    fn insert_items(editor: &ActiveEditor, mut menu: PopupMenu) -> PopupMenu {
-        for entry in insert::MENU {
-            menu = match entry {
-                Some(kind) => {
-                    let kind = *kind;
-                    let editor = editor.clone();
-                    menu.item(
-                        PopupMenuItem::new(kind.label())
-                            .on_click(move |_, window, cx| editor.insert(kind, window, cx)),
-                    )
-                }
-                None => menu.separator(),
-            };
+    /// Close the open menu from outside it, the focus back where it was.
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_some() {
+            self.menu_focus(cx).focus(window, cx);
+            cx.notify();
         }
-        menu
+    }
+
+    fn open_kind(&self) -> Option<MenuKind> {
+        self.menu.as_ref().map(|open| open.kind)
+    }
+
+    /// Open the title bar's menu `kind` under its button.
+    fn open_bar_menu(
+        &mut self,
+        kind: MenuKind,
+        keyboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = MenuKind::BAR.iter().position(|bar| *bar == kind) else {
+            return;
+        };
+        let button = self.bar.buttons.get()[ix];
+        let this = cx.weak_entity();
+        let build = match kind {
+            MenuKind::File => smep_menu(this, |_, _| file_blocks()),
+            MenuKind::Edit => smep_menu(this, edit_blocks),
+            _ => smep_menu(this, view_blocks),
+        };
+        // Just under the bar, which is the window's top.
+        let position = point(button.left(), TITLE_BAR);
+        self.open_menu(kind, position, Anchor::TopLeft, build, keyboard, window, cx);
+    }
+
+    /// A press on a title bar menu's button: open its menu, or close it.
+    fn toggle_bar_menu(&mut self, kind: MenuKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_kind() == Some(kind) {
+            self.close_menu(window, cx);
+        } else {
+            self.open_bar_menu(kind, false, window, cx);
+        }
+    }
+
+    /// The pointer on a title bar menu's button while another's is open:
+    /// that one opens instead.
+    fn hover_bar_menu(&mut self, kind: MenuKind, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.open_kind();
+        if open != Some(kind) && open.is_some_and(|open| MenuKind::BAR.contains(&open)) {
+            self.open_bar_menu(kind, false, window, cx);
+        }
+    }
+
+    /// Left or Right past a title bar menu's ends: the menu beside it, while
+    /// the bar shows (Menu Bar can be turned off from View).
+    fn step_menu(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.menu_bar_shown() {
+            return;
+        }
+        let Some(ix) = self
+            .open_kind()
+            .and_then(|open| MenuKind::BAR.iter().position(|bar| *bar == open))
+        else {
+            return;
+        };
+        let next = (ix as isize + step).rem_euclid(MenuKind::BAR.len() as isize) as usize;
+        self.open_bar_menu(MenuKind::BAR[next], true, window, cx);
+    }
+
+    /// The title bar's swatch: the theme picker under it, or closed.
+    fn toggle_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_kind() == Some(MenuKind::Themes) {
+            self.close_menu(window, cx);
+            return;
+        }
+        let swatch = self.bar.swatch.get();
+        let position = point(swatch.right(), TITLE_BAR);
+        let build = smep_menu(cx.weak_entity(), picker_blocks);
+        self.open_menu(
+            MenuKind::Themes,
+            position,
+            Anchor::TopRight,
+            build,
+            false,
+            window,
+            cx,
+        );
     }
 
     /// Open the block menu under the cursor's line.
     pub fn open_insert_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.insert_menu.is_some() {
+        if self.menu.is_some() {
             return;
         }
         let Some(bounds) = self.cursor_line_bounds(cx) else {
             return;
         };
         let editor = self.active_editor(cx);
+        let build: menu::Build = Rc::new(move |_, _| insert_blocks(&editor));
+        let position = bounds.bottom_left();
         self.open_menu(
-            bounds.bottom_left(),
-            move |menu| Self::insert_items(&editor, menu),
+            MenuKind::Popup,
+            position,
+            Anchor::TopLeft,
+            build,
+            false,
             window,
             cx,
         );
@@ -2891,46 +3534,48 @@ impl Smep {
         cx: &mut Context<Self>,
     ) {
         let editor = self.active_editor(cx);
+        let build: menu::Build = Rc::new(move |_, _| {
+            let row = |icon, label, action: Box<dyn Action>| {
+                Block::Row(Entry::action(icon, label, action))
+            };
+            let mut blocks = vec![
+                row("scissors", "Cut", Box::new(Cut)),
+                row("copy", "Copy", Box::new(Copy)),
+                row("clipboard-paste", "Paste", Box::new(Paste)),
+                Block::Separator,
+            ];
+            blocks.extend(insert_blocks(&editor));
+            blocks
+        });
         self.open_menu(
+            MenuKind::Popup,
             position,
-            move |menu| {
-                let menu = menu
-                    .menu("Cut", Box::new(Cut))
-                    .menu("Copy", Box::new(Copy))
-                    .menu("Paste", Box::new(Paste))
-                    .separator();
-                Self::insert_items(&editor, menu)
-            },
+            Anchor::TopLeft,
+            build,
+            false,
             window,
             cx,
         );
     }
 
-    /// The preview's right-click menu: pick a theme.
+    /// The page's right-click menu: the theme picker.
     pub fn open_theme_menu(
         &mut self,
         position: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self.preview_theme();
-        let this = cx.weak_entity();
-        let effects = PopupMenu::build(window, cx, {
-            let (this, on) = (this.clone(), self.effects());
-            move |menu, _, _| effect_items(menu, on, this)
-        });
+        let build = smep_menu(cx.weak_entity(), picker_blocks);
         self.open_menu(
+            MenuKind::Popup,
             position,
-            move |menu| {
-                theme_items(menu, current, this)
-                    .separator()
-                    .item(PopupMenuItem::submenu("Effects", effects))
-            },
+            Anchor::TopLeft,
+            build,
+            false,
             window,
             cx,
         );
     }
-
     /// A click in the editor below its last line: the Feishu gesture for
     /// "add something at the end". The editor handles the click first (it
     /// moves the cursor); the menu opens on the deferred pass, at the end.
@@ -2972,7 +3617,7 @@ impl Smep {
 
     /// The "+" beside an empty line while the editor has focus.
     fn render_plus(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.insert_menu.is_some() {
+        if self.menu.is_some() {
             return None;
         }
         let editor = self.active_editor(cx);
@@ -3017,8 +3662,7 @@ impl Smep {
     /// The editor's own caret stays; the block shows the character a
     /// command starts from.
     fn render_vim_cursor(&self, window: &Window, cx: &App) -> Option<AnyElement> {
-        if !self.vim_active() || self.vim.mode() != vim::Mode::Normal || self.insert_menu.is_some()
-        {
+        if !self.vim_active() || self.vim.mode() != vim::Mode::Normal || self.menu.is_some() {
             return None;
         }
         let editor = self.active_editor(cx);
@@ -3071,7 +3715,7 @@ impl Smep {
         // The cursor: its line lit, a glow on it, both gliding after it.
         let editor = self.active_editor(cx);
         let caret = (self.editing
-            && self.insert_menu.is_none()
+            && self.menu.is_none()
             && (effects.caret_glow || effects.line_glide)
             && editor.focus_handle(cx).is_focused(window))
         .then(|| editor.read(cx, |state| state.caret()))
@@ -3401,22 +4045,17 @@ impl Smep {
         )
     }
 
-    /// The open insert menu, focused so the keyboard drives it.
-    fn render_insert_menu(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let open = self.insert_menu.as_ref()?;
-        let focus = open.menu.focus_handle(cx);
-        if !focus.contains_focused(window, cx) {
-            focus.focus(window, cx);
+    /// The open menu, focused (or a submenu of it) so the keyboard drives it.
+    fn render_menu(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let open = self.menu.as_ref()?;
+        if !open.menu.read(cx).holds_focus(window, cx) {
+            open.menu.focus_handle(cx).focus(window, cx);
         }
         Some(
             deferred(
                 anchored()
                     .position(open.position)
-                    .anchor(Anchor::TopLeft)
+                    .anchor(open.corner)
                     .snap_to_window_with_margin(px(8.))
                     .child(open.menu.clone()),
             )
@@ -3562,8 +4201,8 @@ impl Render for Smep {
         let vim_cursor = self.render_vim_cursor(window, cx);
         let vim_status = self.render_vim_status(cx);
         let vim_prompt = self.render_vim_prompt(cx);
-        let menu = self.render_insert_menu(window, cx);
-        let title_bar = self.render_title_bar(cx);
+        let menu = self.render_menu(window, cx);
+        let title_bar = self.render_title_bar(&palette, window, cx);
         let tab_bar = self.render_tab_bar(cx);
         let outline = if self.outline_shown() {
             self.render_outline(rows, marked, cx)
@@ -3792,7 +4431,7 @@ mod tests {
     }
 
     fn menu_open(smep: &Entity<Smep>, cx: &VisualTestContext) -> bool {
-        cx.read(|cx| smep.read(cx).insert_menu.is_some())
+        cx.read(|cx| smep.read(cx).menu.is_some())
     }
 
     fn dirty(smep: &Entity<Smep>, cx: &VisualTestContext) -> bool {
@@ -4441,13 +5080,15 @@ mod tests {
             "the theme menu opens over the document"
         );
         draw(cx);
-        // As on the split preview: the first `down` is System, the second Book.
-        cx.simulate_keystrokes("down down enter");
+        // As on the split preview: `down` is System, `right` Book beside it.
+        cx.simulate_keystrokes("down right enter");
         cx.run_until_parked();
         assert_eq!(
             cx.read(|cx| smep.read(cx).preview_theme()),
             PreviewTheme::Book
         );
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
         assert!(!menu_open(&smep, cx));
 
         // Over an open block the right-click is the block editor's own.
@@ -5749,7 +6390,7 @@ mod tests {
         assert!(menu_open(&smep, cx), "right-click opens smep's menu");
         assert!(!cx.read(|cx| {
             smep.read(cx)
-                .insert_menu
+                .menu
                 .as_ref()
                 .unwrap()
                 .menu
@@ -5784,15 +6425,19 @@ mod tests {
         );
         draw(cx);
 
-        // First `down` selects System (the current one), then Book, Book
-        // Dark, Paper.
-        cx.simulate_keystrokes("down down down down enter");
+        // The themes are tiles, four a row: `down` selects the first,
+        // System (the current one), then Book, Book Dark, Paper along it.
+        cx.simulate_keystrokes("down right right right enter");
         cx.run_until_parked();
 
         assert_eq!(
             cx.read(|cx| smep.read(cx).preview_theme()),
             PreviewTheme::Paper
         );
+        // The picker stays to try another; Escape puts it away.
+        assert!(menu_open(&smep, cx));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
         assert!(!menu_open(&smep, cx));
         assert!(
             std::fs::read_to_string(dir.path("settings.toml"))
@@ -6876,7 +7521,7 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_active_tab_is_underlined_in_the_themes_gradient(cx: &mut TestAppContext) {
+    fn the_active_tab_is_edged_in_the_themes_gradient(cx: &mut TestAppContext) {
         let (smep, cx) = open_reading(
             cx,
             markdown(SECTIONS),
@@ -6901,17 +7546,24 @@ mod tests {
                     .collect::<Vec<_>>()
             })
         };
+        // Scene bounds are in scaled pixels.
+        let scale = cx.update(|window, _| window.scale_factor());
         let with = gradients(cx);
         set_effect(&smep, Effect::Accents, false, cx);
         let without = gradients(cx);
-        let underline: Vec<_> = with.iter().filter(|q| !without.contains(q)).collect();
-        assert_eq!(underline.len(), 1, "{with:?} / {without:?}");
-        // Scene bounds are in scaled pixels.
-        let scale = cx.update(|window, _| window.scale_factor());
-        let (top, height) = (underline[0].0 / scale, underline[0].1 / scale);
+        // The gradients the accents add that are lines (the seal and the
+        // swatch take it too).
+        let mut edges: Vec<_> = with
+            .iter()
+            .filter(|q| !without.contains(q) && q.1 / scale <= 2.)
+            .collect();
+        edges.dedup();
+        assert_eq!(edges.len(), 1, "{with:?} / {without:?}");
+        let top = edges[0].0 / scale;
+        // Along the top of the active tab, in the tab row under the bar.
         assert!(
-            height <= 2. && top < 80.,
-            "a thin line in the tab bar: {top} {height}"
+            top >= f32::from(super::TITLE_BAR) && top < f32::from(super::TITLE_BAR) + 38.,
+            "the active tab's top edge: {top}"
         );
     }
 
@@ -6996,5 +7648,395 @@ mod tests {
             Smep::title_for(Some(Path::new("/x/a.md")), true),
             "● a.md — smep"
         );
+    }
+
+    // The title bar and smep's own menus.
+
+    fn center_of(selector: &'static str, cx: &mut VisualTestContext) -> (f32, f32) {
+        draw(cx);
+        let bounds = cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is drawn"));
+        (f32::from(bounds.center().x), f32::from(bounds.center().y))
+    }
+
+    fn press(selector: &'static str, cx: &mut VisualTestContext) {
+        let (x, y) = center_of(selector, cx);
+        mouse_down(cx, MouseButton::Left, x, y);
+        draw(cx);
+    }
+
+    fn point_at(selector: &'static str, cx: &mut VisualTestContext) {
+        let (x, y) = center_of(selector, cx);
+        cx.simulate_mouse_move(point(px(x), px(y)), None, Default::default());
+        draw(cx);
+    }
+
+    fn keys(keys: &str, cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes(keys);
+        draw(cx);
+    }
+
+    fn open_kind(smep: &Entity<Smep>, cx: &VisualTestContext) -> Option<super::MenuKind> {
+        cx.read(|cx| smep.read(cx).open_kind())
+    }
+
+    /// The entry selected in the innermost menu open.
+    fn selected(smep: &Entity<Smep>, cx: &VisualTestContext) -> Option<String> {
+        cx.read(|cx| {
+            let mut menu = smep.read(cx).menu.as_ref()?.menu.clone();
+            while let Some(sub) = menu.read(cx).submenu().cloned() {
+                menu = sub;
+            }
+            menu.read(cx)
+                .selected_label()
+                .map(|label| label.to_string())
+        })
+    }
+
+    #[gpui_kit::test]
+    fn the_title_bar_is_taller_and_draws_its_own_window_controls(cx: &mut TestAppContext) {
+        let (_smep, cx) = open_reading(cx, markdown("# T"), Settings::default());
+        draw(cx);
+        // The bar's content, over the hairline along its foot.
+        let bar = cx
+            .debug_bounds("title-bar")
+            .expect("the title bar is drawn");
+        assert_eq!(bar.top(), px(0.));
+        assert_eq!(bar.bottom() + px(1.), super::TITLE_BAR);
+        let close = cx.debug_bounds("window-close");
+        if cfg!(target_os = "windows") {
+            let close = close.expect("Windows' controls are drawn");
+            assert_eq!(close.size.width, super::WINDOW_CONTROL);
+            assert_eq!(close.size.height, bar.size.height, "the bar's full height");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_menu_bar_opens_switches_and_closes_from_its_buttons(cx: &mut TestAppContext) {
+        let (smep, cx) = open_reading(cx, markdown("# T"), Settings::default());
+        // The pointer alone opens nothing.
+        point_at("menu-edit", cx);
+        assert_eq!(open_kind(&smep, cx), None);
+
+        press("menu-file", cx);
+        assert_eq!(open_kind(&smep, cx), Some(super::MenuKind::File));
+        // Under its button, clear of the bar.
+        let button = cx.debug_bounds("menu-file").unwrap();
+        let at = cx.read(|cx| smep.read(cx).menu.as_ref().unwrap().position);
+        assert_eq!(at, point(button.left(), super::TITLE_BAR));
+
+        point_at("menu-edit", cx);
+        assert_eq!(
+            open_kind(&smep, cx),
+            Some(super::MenuKind::Edit),
+            "the pointer switches"
+        );
+        press("menu-edit", cx);
+        assert_eq!(open_kind(&smep, cx), None, "a second press closes");
+
+        // A press anywhere else closes it (and goes on to what is there).
+        press("menu-view", cx);
+        assert_eq!(open_kind(&smep, cx), Some(super::MenuKind::View));
+        mouse_down(cx, MouseButton::Left, 700., 500.);
+        assert_eq!(open_kind(&smep, cx), None);
+
+        // Escape closes it too, the focus back on the page being read.
+        press("menu-file", cx);
+        let held = cx.update(|window, cx| smep.read(cx).reading_focus.is_focused(window));
+        assert!(!held, "the menu has the keys while open");
+        keys("escape", cx);
+        assert_eq!(open_kind(&smep, cx), None);
+        let focused = cx.update(|window, cx| smep.read(cx).reading_focus.is_focused(window));
+        assert!(focused);
+    }
+
+    #[gpui_kit::test]
+    fn the_arrows_go_along_the_menu_bar(cx: &mut TestAppContext) {
+        let (smep, cx) = open_reading(cx, markdown("# T"), Settings::default());
+        press("menu-file", cx);
+        assert_eq!(
+            selected(&smep, cx),
+            None,
+            "a menu opened by the pointer selects nothing"
+        );
+        keys("right", cx);
+        assert_eq!(open_kind(&smep, cx), Some(super::MenuKind::Edit));
+        assert_eq!(selected(&smep, cx).as_deref(), Some("Undo"));
+        keys("left left", cx);
+        assert_eq!(
+            open_kind(&smep, cx),
+            Some(super::MenuKind::View),
+            "round past File"
+        );
+        assert_eq!(selected(&smep, cx).as_deref(), Some("Read"));
+        keys("escape", cx);
+        assert_eq!(open_kind(&smep, cx), None);
+
+        // With the bar turned off from View, View stays where it is.
+        press("menu-view", cx);
+        keys("up up", cx);
+        assert_eq!(selected(&smep, cx).as_deref(), Some("Menu Bar"));
+        keys("enter", cx);
+        assert!(!cx.read(|cx| smep.read(cx).menu_bar_shown()));
+        keys("left", cx);
+        assert_eq!(open_kind(&smep, cx), Some(super::MenuKind::View));
+    }
+
+    #[gpui_kit::test]
+    fn a_switch_keeps_its_menu_open_and_a_command_closes_it(cx: &mut TestAppContext) {
+        let (smep, cx) = open_reading(cx, markdown("# T"), Settings::default());
+        press("menu-edit", cx);
+        // Up from nothing: the last entry, Vim Mode.
+        keys("up", cx);
+        assert_eq!(selected(&smep, cx).as_deref(), Some("Vim Mode"));
+        keys("enter", cx);
+        assert!(cx.read(|cx| smep.read(cx).vim_enabled()));
+        assert_eq!(open_kind(&smep, cx), Some(super::MenuKind::Edit));
+        keys("space", cx);
+        assert!(!cx.read(|cx| smep.read(cx).vim_enabled()), "and back");
+        keys("escape", cx);
+
+        // New Tab goes to the window as its key would, and the menu closes.
+        press("menu-file", cx);
+        keys("down enter", cx);
+        assert_eq!(cx.read(|cx| smep.read(cx).tabs.len()), 2);
+        assert_eq!(open_kind(&smep, cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn an_editing_command_closes_its_menu_and_lands_in_the_editor(cx: &mut TestAppContext) {
+        let (smep, cx) = open_with(cx, markdown("# T"), Settings::default());
+        let editor = editor(&smep, cx);
+        type_text(&editor, "# T\nmore", cx);
+        press("menu-edit", cx);
+        // Undo: nothing about it closes menus but the menu itself.
+        keys("down enter", cx);
+        assert_eq!(open_kind(&smep, cx), None);
+        assert_eq!(value(&editor, cx), "# T");
+        let focused = cx.update(|window, cx| editor.read(cx).focus_handle(cx).is_focused(window));
+        assert!(focused, "the focus back in the editor");
+    }
+
+    #[gpui_kit::test]
+    fn the_view_menus_segments_set_the_mode_layout_and_width(cx: &mut TestAppContext) {
+        let (smep, cx) = open_reading(cx, markdown("# T"), Settings::default());
+        press("menu-view", cx);
+        keys("down", cx);
+        assert_eq!(selected(&smep, cx).as_deref(), Some("Read"));
+        keys("right enter", cx);
+        assert!(cx.read(|cx| smep.read(cx).is_editing()), "Write");
+        assert_eq!(
+            open_kind(&smep, cx),
+            Some(super::MenuKind::View),
+            "still open"
+        );
+
+        // Down keeps the column: Write is over Split.
+        keys("down", cx);
+        assert_eq!(selected(&smep, cx).as_deref(), Some("Split"));
+        keys("left enter", cx);
+        assert_eq!(cx.read(|cx| smep.read(cx).layout()), ViewMode::Source);
+
+        keys("down right right enter", cx);
+        assert_eq!(cx.read(|cx| smep.read(cx).text_width()), TextWidth::Wide);
+        assert_eq!(open_kind(&smep, cx), Some(super::MenuKind::View));
+
+        // Up to the mode again: Rendered over Wide, Write over Rendered.
+        keys("up up", cx);
+        assert_eq!(selected(&smep, cx).as_deref(), Some("Write"));
+        keys("left enter", cx);
+        assert!(!cx.read(|cx| smep.read(cx).is_editing()), "Read");
+        assert_eq!(
+            open_kind(&smep, cx),
+            Some(super::MenuKind::View),
+            "still open"
+        );
+        keys("escape", cx);
+        let focused = cx.update(|window, cx| smep.read(cx).reading_focus.is_focused(window));
+        assert!(focused, "the focus on the page being read");
+    }
+
+    #[gpui_kit::test]
+    fn the_theme_submenu_opens_beside_and_closes_alone(cx: &mut TestAppContext) {
+        let (smep, cx) = open_reading(cx, markdown("# T"), Settings::default());
+        press("menu-view", cx);
+        // Read, Source, Narrow, Outline, Theme.
+        keys("down down down down down", cx);
+        assert_eq!(selected(&smep, cx).as_deref(), Some("Theme"));
+        keys("right", cx);
+        assert_eq!(selected(&smep, cx).as_deref(), Some("System (Book)"));
+        keys("right enter", cx);
+        assert_eq!(
+            cx.read(|cx| smep.read(cx).preview_theme()),
+            PreviewTheme::Book
+        );
+        keys("escape", cx);
+        assert_eq!(
+            open_kind(&smep, cx),
+            Some(super::MenuKind::View),
+            "only the submenu closed"
+        );
+        assert_eq!(selected(&smep, cx).as_deref(), Some("Theme"));
+        keys("escape", cx);
+        assert_eq!(open_kind(&smep, cx), None);
+    }
+
+    #[gpui_kit::test]
+    fn the_swatch_opens_and_closes_the_theme_picker(cx: &mut TestAppContext) {
+        let (smep, cx) = open_reading(cx, markdown("# T"), Settings::default());
+        press("theme-swatch", cx);
+        assert_eq!(open_kind(&smep, cx), Some(super::MenuKind::Themes));
+        // Its right edge under the swatch's.
+        let swatch = cx.debug_bounds("theme-swatch").unwrap();
+        let drawn = cx.read(|cx| smep.read(cx).menu.as_ref().unwrap().menu.read(cx).drawn());
+        // Right edges together (to the pixel `anchored` rounds to).
+        assert!(
+            (drawn.right() - swatch.right()).abs() <= px(1.),
+            "{drawn:?} {swatch:?}"
+        );
+        assert!(
+            drawn.left() < swatch.left(),
+            "it opens leftward, into the window"
+        );
+        press("theme-swatch", cx);
+        assert_eq!(open_kind(&smep, cx), None);
+    }
+
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let (x, y) = center_of(selector, cx);
+        cx.simulate_click(point(px(x), px(y)), Default::default());
+        draw(cx);
+    }
+
+    #[gpui_kit::test]
+    fn the_chromes_buttons_do_what_they_show(cx: &mut TestAppContext) {
+        let (smep, cx) = open_reading(cx, markdown("# T"), Settings::default());
+        click("mode-write", cx);
+        assert!(cx.read(|cx| smep.read(cx).is_editing()));
+        click("mode-read", cx);
+        assert!(!cx.read(|cx| smep.read(cx).is_editing()));
+
+        let shown = cx.read(|cx| smep.read(cx).outline_shown());
+        click("outline-toggle", cx);
+        assert_eq!(cx.read(|cx| smep.read(cx).outline_shown()), !shown);
+
+        // The dot beside the name while the document has unsaved changes.
+        assert!(cx.debug_bounds("dirty-dot").is_none());
+        type_text(&editor(&smep, cx), "# T\nmore", cx);
+        draw(cx);
+        assert!(cx.debug_bounds("dirty-dot").is_some());
+
+        // Tabs: + adds one, the × of one closes it.
+        cx.update(|window, cx| {
+            smep.update(cx, |this, cx| {
+                this.add_documents(vec![markdown("# B")], window, cx)
+            })
+        });
+        click("new-tab", cx);
+        assert_eq!(cx.read(|cx| smep.read(cx).tabs.len()), 3);
+        click("close-tab-2", cx);
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| smep.read(cx).tabs.len()), 2);
+    }
+
+    #[gpui_kit::test]
+    fn many_tabs_scroll_and_keep_the_one_shown_and_plus_in_view(cx: &mut TestAppContext) {
+        let (smep, cx) = open_reading(cx, markdown("# T"), Settings::default());
+        let more = (0..40).map(|i| markdown(&format!("# Tab {i}"))).collect();
+        cx.update(|window, cx| smep.update(cx, |this, cx| this.add_documents(more, window, cx)));
+        cx.update(|window, cx| smep.update(cx, |this, cx| this.activate(40, window, cx)));
+        frame(cx);
+        frame(cx);
+        let width = cx.update(|window, _| window.viewport_size().width);
+        let strip = cx.debug_bounds("tab-strip").expect("the tabs are drawn");
+        let plus = cx.debug_bounds("new-tab").expect("+ is drawn");
+        assert!(
+            plus.right() <= width,
+            "+ inside the window: {plus:?} of {width:?}"
+        );
+        assert!(strip.right() <= plus.left());
+        // The tabs shrink to make room, to a readable width and no further;
+        // then the strip scrolls.
+        for name in ["tab-0", "tab-20", "tab-40"] {
+            let tab = cx.debug_bounds(name).unwrap();
+            let off = (tab.size.width - super::TAB_MIN).abs();
+            assert!(off < px(1.), "{name}: {tab:?}, not {:?}", super::TAB_MIN);
+        }
+        // The last tab's × is shown with it, inside the strip.
+        let close = cx
+            .debug_bounds("close-tab-40")
+            .expect("the tab shown is drawn");
+        assert!(
+            close.left() >= strip.left() && close.right() <= strip.right(),
+            "{close:?} in {strip:?}"
+        );
+        // Back to the first: it scrolls back into view.
+        cx.update(|window, cx| smep.update(cx, |this, cx| this.activate(0, window, cx)));
+        frame(cx);
+        frame(cx);
+        let close = cx.debug_bounds("close-tab-0").unwrap();
+        assert!(close.left() >= strip.left(), "{close:?} in {strip:?}");
+    }
+
+    #[gpui_kit::test]
+    fn a_long_name_in_a_narrow_window_shortens_and_overlaps_nothing(cx: &mut TestAppContext) {
+        let folder = "a-folder-with-a-rather-long-name-that-goes-on-and-on";
+        let name = "the-notes-from-the-very-long-meeting-about-the-redesign-of-the-window.md";
+        let document = Document {
+            path: Some(std::env::temp_dir().join(folder).join(name)),
+            ..markdown("# T")
+        };
+        let (_smep, cx) = open_reading(cx, document, Settings::default());
+        for width in [1200., 720., f32::from(super::MIN_WINDOW.width)] {
+            cx.simulate_resize(gpui_kit::size(px(width), px(500.)));
+            frame(cx);
+            let bar = cx.debug_bounds("title-bar").unwrap();
+            assert!(
+                bar.right() <= px(width),
+                "{width}: the bar {bar:?} in the window"
+            );
+            if cfg!(target_os = "windows") {
+                let close = cx.debug_bounds("window-close").unwrap();
+                assert_eq!(
+                    close.right(),
+                    px(width),
+                    "{width}: close at the window's edge"
+                );
+            }
+            let title = cx.debug_bounds("title").unwrap();
+            let outline = cx.debug_bounds("outline-toggle").unwrap();
+            let swatch = cx.debug_bounds("theme-swatch").unwrap();
+            let view = cx.debug_bounds("menu-view").unwrap();
+            assert!(
+                swatch.right() <= bar.right(),
+                "{width}: swatch {swatch:?} in {bar:?}"
+            );
+            assert!(
+                view.right() <= title.left(),
+                "{width}: {view:?} before {title:?}"
+            );
+            assert!(
+                title.right() <= outline.left(),
+                "{width}: {title:?} before {outline:?}"
+            );
+            assert!(
+                title.size.width >= px(40.),
+                "{width}: some of the name shows"
+            );
+            let folder = cx.debug_bounds("title-folder").unwrap();
+            let name = cx.debug_bounds("title-name").unwrap();
+            assert!(
+                name.size.width > folder.size.width * 2.,
+                "{width}: the folder gives way first: {folder:?} {name:?}"
+            );
+            for part in ["title-folder", "title-name"] {
+                let part = cx.debug_bounds(part).unwrap();
+                assert!(
+                    part.left() >= title.left() && part.right() <= title.right(),
+                    "{width}: {part:?} in {title:?}"
+                );
+            }
+        }
     }
 }

@@ -591,7 +591,7 @@ pub fn marker(bounds: Bounds<Pixels>, palette: &Palette) -> AnyElement {
             .debug_selector(|| "outline-marker".into())
             .w(bounds.size.width)
             .h(bounds.size.height)
-            .rounded(px(6.))
+            .rounded(px(7.))
             .bg(wash)
             .child(
                 div()

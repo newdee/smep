@@ -20,6 +20,7 @@ mod insert;
 mod instance;
 mod io;
 mod keymap;
+mod menu;
 mod motion;
 mod outline;
 mod rendered;
@@ -33,7 +34,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use futures::StreamExt as _;
-use gpui_kit::assets::Assets;
 use gpui_kit::component::{Root, TitleBar};
 use gpui_kit::*;
 
@@ -183,7 +183,7 @@ fn main() {
     let first = documents.next().unwrap_or_else(Document::empty);
     let rest: Vec<Document> = documents.collect();
 
-    let app = gpui_kit::application().with_assets(Assets);
+    let app = gpui_kit::application().with_assets(menu::AppAssets);
     app.on_open_urls(move |urls| {
         let paths = urls
             .iter()
@@ -203,9 +203,16 @@ fn main() {
         cx.set_quit_mode(QuitMode::LastWindowClosed);
 
         // The window draws its own title bar (menus, document name, window
-        // controls); the platform frame is hidden.
+        // controls); the platform frame is hidden. macOS's traffic lights
+        // sit centred in the bar, which is taller than the kit's.
+        let titlebar = TitleBar::title_bar_options();
         let options = WindowOptions {
+            titlebar: Some(TitlebarOptions {
+                traffic_light_position: Some(point(px(14.), px(15.))),
+                ..titlebar
+            }),
             window_bounds: Some(WindowBounds::centered(None, size(px(1200.), px(800.)), cx)),
+            window_min_size: Some(app::MIN_WINDOW),
             #[cfg(target_os = "linux")]
             window_decorations: Some(WindowDecorations::Client),
             // The desktop matches the window to `smep.desktop` (and its

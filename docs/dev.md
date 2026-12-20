@@ -218,6 +218,43 @@ from the window's appearance; smep no longer calls
 `accent2` (a second accent for gradients), `glow` and `glass` (the
 paper's opacity on a translucent window).
 
+### Menus and the title bar
+
+Every menu is smep's own (`src/menu.rs`), not gpui-kit's `PopupMenu`:
+the title bar's File, Edit and View, the theme picker under the swatch,
+the editor's right-click menu, the page's and the insert menu. The rules:
+
+- A menu is a builder of `Block`s (rows, separators, labels, captions,
+  segments, grids) run every frame, so a switch, an option or a tile shows
+  the state it changed and the menu can stay open (`Entry::switch`,
+  `option`, `tile`); `Entry::action` closes it and sends the action from
+  the menu's `Target`, the focus `Smep::menu_focus` names when it is used.
+  The builder runs when drawn, never when the menu is made: it reads
+  `Smep`, which is being updated while a menu opens.
+- The keys move through the entries as they are laid out (`Menu::moved`,
+  tested without a window); at a bar menu's ends Left / Right emit `Step`
+  and `Smep` opens the neighbour.
+- A press outside closes a menu, the bar's buttons too: the press then
+  reaches the button, which opens its menu or finds none to close. The
+  dismissal arrives after, and `Smep` drops it unless it is from the menu
+  still open.
+- Icons are Lucide names listed in `menu::ICONS`; `icon()` refuses any
+  other in debug builds, and `menu::AppAssets` bundles those gpui-kit's
+  `Assets` leave out (a test loads every one).
+- On Windows the window controls are drawn here (46 × the bar); each one
+  `occlude`s, because the first control area under the pointer wins and
+  the bar beneath is a drag area, and none sits inside an element that
+  stops the mouse down, which Windows would then not see. Linux keeps
+  gpui-kit's controls; macOS's traffic lights are placed in `main.rs`.- The bar's contents are laid over gpui-kit's `TitleBar` row
+  (`absolute`, `inset_0`): that row is `flex_shrink_0` (`gpui-component`'s
+  `title_bar.rs`) and would grow to its content, pushing the buttons out
+  of the window; laid over it, the folder and the name truncate instead,
+  the folder first (`FOLDER_SHRINK`).
+  The window is at least `MIN_WINDOW` (680 × 420), where every button and
+  some of the name still fit (`a_long_name_in_a_narrow_window_…`).
+- Tabs shrink to `TAB_MIN`, then scroll in their own strip; `show_active`
+  scrolls the one shown into view, and + stays outside the strip.
+
 ### Effects
 
 `src/motion.rs` holds the effects (`Effects`, a `[effects]` table in

@@ -64,6 +64,24 @@ impl BlockKind {
         }
     }
 
+    /// The (Lucide) icon beside it in the menu.
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Heading1 => "heading-1",
+            Self::Heading2 => "heading-2",
+            Self::Heading3 => "heading-3",
+            Self::BulletList => "list",
+            Self::NumberedList => "list-ordered",
+            Self::TaskList => "list-todo",
+            Self::Quote => "quote",
+            Self::CodeBlock => "square-code",
+            Self::Table => "table",
+            Self::Divider => "minus",
+            Self::Image => "image",
+            Self::Link => "link",
+        }
+    }
+
     /// The text that replaces the line, and the byte offset inside it where
     /// the cursor goes.
     pub fn snippet(self) -> (&'static str, usize) {

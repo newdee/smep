@@ -1052,6 +1052,56 @@ fn css(colour: Hsla) -> String {
     format!("{}{alpha:02x}", hex(colour))
 }
 
+/// The title bar's colour of a whole-window theme: a step off the paper.
+fn bar_colour(palette: &Palette) -> Hsla {
+    if palette.dark {
+        mix(palette.background, palette.foreground, 0.04)
+    } else {
+        palette.wash
+    }
+}
+
+/// How a theme shows in the theme picker: its window's bar over its paper,
+/// its ink, its accent (two where it runs one into another), its type.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Swatch {
+    pub bar: Hsla,
+    pub paper: Hsla,
+    pub ink: Hsla,
+    pub accent: Hsla,
+    pub accent2: Option<Hsla>,
+    pub font: Option<&'static str>,
+}
+
+impl PreviewTheme {
+    /// The swatch, `system_dark` the system's appearance (which the themes
+    /// that dress only the page leave the window, and System the page, to).
+    pub fn swatch(self, system_dark: bool) -> Swatch {
+        let follow = |light: Self, dark: Self| if system_dark { dark } else { light };
+        let palette = self
+            .palette()
+            .or_else(|| follow(Self::Book, Self::BookDark).palette())
+            .expect("Book has a palette");
+        let bar = match self.chrome() {
+            Some(_) => bar_colour(&palette),
+            None => {
+                follow(Self::Paper, Self::PaperDark)
+                    .palette()
+                    .expect("Paper has a palette")
+                    .wash
+            }
+        };
+        Swatch {
+            bar,
+            paper: palette.background,
+            ink: palette.foreground,
+            accent: palette.link,
+            accent2: palette.accent2,
+            font: palette.font_family(),
+        }
+    }
+}
+
 /// The application theme of a whole-window theme, in the shape of
 /// `assets/themes/paper.json`: the window's colours derived from the
 /// palette (bars a step off the paper, the accent for the primary
@@ -1061,11 +1111,7 @@ fn chrome_json(name: &str, palette: &Palette, chrome: &Chrome) -> serde_json::Va
     let tint = |colour: Hsla, alpha: f32| css(colour.opacity(alpha));
     let (bg, fg, accent) = (palette.background, palette.foreground, palette.link);
     let (wash, border, muted, faint) = (palette.wash, palette.border, palette.muted, palette.faint);
-    let bar = if palette.dark {
-        mix(bg, fg, 0.04)
-    } else {
-        wash
-    };
+    let bar = bar_colour(palette);
     let popover = if palette.dark {
         mix(bg, fg, 0.07)
     } else {

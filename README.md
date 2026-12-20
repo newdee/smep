@@ -75,8 +75,13 @@ preview are built on gpui-kit and GPUI, which are themselves young.
   Markdown source, sized to its text; click elsewhere or press Escape and it
   renders again. A click below the last block starts a new one; `/` there
   opens the block menu.
-- Frameless window: File / Edit / View menus live in the title bar and can be
-  hidden; full screen on a key.
+- Frameless window with a roomy title bar: File / Edit / View menus (they
+  can be hidden), the document's folder and name with a dot while unsaved,
+  the outline button, Read / Write, and a swatch that opens the themes.
+  The menus are smep's own: icons, keys, switches that stay open, the
+  mode, layout and text width side by side in View, and the themes as
+  tiles; the arrow keys move through them and from one menu to the next.
+  Full screen on a key.
 - A menu of blocks (headings, lists, task list, quote, code block, table,
   divider, image, link) wherever you ask for it: type `/` on an empty line,
   click the `+` beside one, click below the end of the text, or right-click.
@@ -88,7 +93,8 @@ preview are built on gpui-kit and GPUI, which are themselves young.
   terminal in monospace), Mist Glass (light, cool, made for the
   translucent window), Ink (ink and vermilion on rice paper, set as a book)
   and Blueprint (white lines on blueprint blue). Pick one under View, Theme,
-  or right-click the preview or the rendered document. The choice is
+  from the swatch in the title bar, or right-click the preview or the
+  rendered document; the picker stays open to try another. The choice is
   remembered in
   `settings.toml` under the platform config directory (`~/.config/smep`,
   `~/Library/Application Support/smep`, `%APPDATA%\smep`, or
@@ -108,15 +114,17 @@ preview are built on gpui-kit and GPUI, which are themselves young.
   inside Markdown renders too, and `.html` files open straight into the
   HTML preview.
 - Tabs: every document opens in a tab of its own (the bar shows from the
-  second one); Ctrl+T a new one, Ctrl+W closes one, Ctrl+Tab moves on. A
+  second one); Ctrl+T or the bar's + a new one, Ctrl+W or a tab's × closes
+  one, Ctrl+Tab moves on. Many tabs scroll along the bar, the one shown
+  kept in view. A
   file opened from the file manager, or `smep FILE` while smep is running,
   lands in a tab of the window that is already open.
 - The outline: the document's headings beside it, shown from the start;
   a click goes to that section, and the section being read is marked.
   The triangle before a section folds the headings it holds; 1, 2, 3 and
   All in the outline's head list the headings down to that level. Fold it
-  away (its ‹, the Outline button or Ctrl+Shift+L) to a strip along the
-  edge, and unfold it from there.
+  away (its ‹, the outline button in the title bar or Ctrl+Shift+L) to a
+  strip along the edge, and unfold it from there.
 - Vim mode (Edit, Vim Mode; off until you turn it on, then remembered):
   the editor and the block being edited in the rendered view take Vim's
   keys, with Normal, Insert, Visual and Visual Line modes, the mode in the
@@ -163,7 +171,7 @@ preview are built on gpui-kit and GPUI, which are themselves young.
   to the section being read, with a reading-progress bar along the top of
   the page; a page rises into place when it opens or its tab comes up; a
   § beside the heading under the pointer goes to it; and the new themes'
-  accents run as a gradient (the active tab's underline, the outline's
+  accents run as a gradient (the active tab's top edge, the outline's
   marker, the progress bar) with a glow under code. All on by default but
   one: Translucent Window, which lets the desktop show through a frosted
   window (Mica on Windows, the blur on macOS and on Linux compositors that
@@ -193,7 +201,7 @@ preview are built on gpui-kit and GPUI, which are themselves young.
 | Edit a block in the rendered view | click it | click it |
 | Finish editing a block | Escape (or click elsewhere) | Escape (or click elsewhere) |
 | Block menu / clipboard | right-click the editor | right-click the editor |
-| Theme, effects | View, Theme / Effects, or right-click the preview or the rendered document | same |
+| Theme, effects | View, Theme / Effects, the swatch in the title bar, or right-click the preview or the rendered document | same |
 | Find in editor | Ctrl+F | Cmd+F |
 | Find and replace | Ctrl+H | Cmd+Shift+F |
 | Document start / end | Ctrl+Home / Ctrl+End | Cmd+Up / Cmd+Down |
