@@ -4,7 +4,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/smep.svg)](https://crates.io/crates/smep)
 [![CI](https://github.com/newdee/smep/actions/workflows/ci.yml/badge.svg)](https://github.com/newdee/smep/actions/workflows/ci.yml)
-[![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+[![license](https://img.shields.io/badge/license-MITNC--1.0-blue.svg)](#license)
 
 **smep** is a markdown editor with live preview, built in pure Rust on the
 [GPUI](https://www.gpui.rs) framework (the UI toolkit behind the Zed editor).
@@ -353,13 +353,8 @@ File, "Open Markdown Files with smep" does what the system allows:
 
 ## License
 
-Licensed under either of
+smep is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
 
-- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
-- MIT license ([LICENSE-MIT](LICENSE-MIT))
-
-at your option.
-
-Unless you explicitly state otherwise, any contribution intentionally submitted
-for inclusion in this work by you shall be dual licensed as above, without any
+Unless you explicitly state otherwise, any contribution you intentionally
+submit for inclusion in smep will be licensed under MITNC-1.0 without
 additional terms or conditions.

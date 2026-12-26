@@ -6,7 +6,7 @@ rust-version = "1.97"
 description = "A Simple Markdown Editor & Previewer, written in Rust"
 readme = "README.md"
 repository = "https://github.com/newdee/smep"
-license = "MIT OR Apache-2.0"
+license-file = "LICENSE"
 keywords = ["markdown", "editor", "preview", "gui", "gpui"]
 categories = ["text-editors"]
 include = [
@@ -19,7 +19,7 @@ include = [
     "build.rs",
     "Cargo.toml",
     "README.md",
-    "LICENSE-*",
+    "LICENSE",
 ]
 
 [features]
